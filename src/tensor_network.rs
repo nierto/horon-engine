@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::collections::BinaryHeap;
 use std::fmt::{self, Debug, Formatter};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use dashmap::DashMap;
 use g_math::fixed_point::{Q64_64 as FixedPoint, FixedVector};
@@ -19,6 +20,28 @@ use crate::constants;
 use crate::cell_index::CellIndex;
 use crate::metric_tree::EuclideanMetric;
 use crate::semantic_index::SemanticIndexCache;
+
+/// Monotonic generator of per-network identities so external caches (like
+/// [`crate::SemanticDisk`]) cannot alias across distinct `Store` instances that
+/// happen to share the same `semantic_epoch`.
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Process-local wall-clock seconds, or `0` on `wasm32` where
+/// `SystemTime::now()` is unavailable and would panic at runtime.
+#[inline]
+fn current_unix_secs() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+}
 
 /// Exact metadata stored per node. Never lossy-compressed.
 #[derive(Clone, Debug)]
@@ -47,10 +70,7 @@ pub struct NodeMetadata {
 impl NodeMetadata {
     /// Create new metadata with current timestamp.
     pub fn new(key: String, content_type: Option<String>) -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = current_unix_secs();
 
         Self {
             key,
@@ -63,10 +83,7 @@ impl NodeMetadata {
 
     /// Record that this process mutated the node.
     pub fn touch(&mut self) {
-        self.touched_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        self.touched_at = current_unix_secs();
     }
 }
 
@@ -96,6 +113,8 @@ pub struct CompressedNode {
     /// Semantic coordinates — raw Q64.64 bytes (16 bytes per dimension).
     /// Empty if no semantic dimensions are set.
     semantic_coords: Vec<u8>,
+    /// Whether this node has a geometric embedding (false for data-only nodes).
+    is_embedded: bool,
 }
 
 impl CompressedNode {
@@ -106,7 +125,13 @@ impl CompressedNode {
             value,
             children: Vec::new(),
             semantic_coords: Vec::new(),
+            is_embedded: false,
         }
+    }
+
+    /// Whether this node has a geometric embedding in the Poincaré disk.
+    pub fn is_embedded(&self) -> bool {
+        self.is_embedded
     }
 
     /// Get the node metadata.
@@ -130,14 +155,23 @@ impl CompressedNode {
         self.node_metadata.touch();
     }
 
-    /// Add a child node reference.
+    /// Add a child node reference (deduplicating by cached id).
     pub fn add_child(&mut self, signature: GeometricSignature) {
-        self.children.push(signature);
+        if !self.children.iter().any(|sig| sig.id() == signature.id()) {
+            self.children.push(signature);
+        }
     }
 
     /// Remove a child reference by unique id (used when the child is deleted).
     pub fn remove_child(&mut self, unique_id: &str) {
-        self.children.retain(|sig| sig.unique_id() != unique_id);
+        self.children.retain(|sig| sig.id() != unique_id);
+    }
+
+    /// Replace an existing child reference (`old_uid`) with `new_sig`, or add
+    /// `new_sig` if `old_uid` was not present.
+    pub(crate) fn replace_child(&mut self, old_uid: &str, new_sig: GeometricSignature) {
+        self.children.retain(|sig| sig.id() != old_uid && sig.id() != new_sig.id());
+        self.children.push(new_sig);
     }
 
     /// Get the child node references.
@@ -176,6 +210,8 @@ impl CompressedNode {
 /// Internal maps use DashMap for lock-free concurrent reads, preparing
 /// for multi-threaded access in later phases.
 pub struct HyperbolicTensorNetwork {
+    /// Unique per-instance identity (for external cache isolation).
+    store_id: u64,
     /// The disk these points live in: dimension and the origin. Geometry
     /// only — it holds no nodes.
     poincare_disk: PoincareDisk,
@@ -204,6 +240,7 @@ impl HyperbolicTensorNetwork {
     /// Create a new hyperbolic tensor network with the given Sarkar scale factor τ.
     pub fn new(dimension: usize, tau: FixedPoint) -> Self {
         Self {
+            store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             poincare_disk: PoincareDisk::new(dimension),
             cell_index: CellIndex::default(),
             nodes: DashMap::new(),
@@ -216,13 +253,31 @@ impl HyperbolicTensorNetwork {
         }
     }
 
+    /// Unique per-instance identifier for external caches (such as `SemanticDisk`).
+    pub(crate) fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
     /// Add a node to the DashMap without computing geometric embedding.
     ///
     /// Creates a key-derived unique_id for path_map/id_to_path lookups.
     /// Semantic queries (nearest_semantic, neighbors_semantic, get/set)
     /// work normally. Spatial queries (nearest, neighbors) will not
     /// find this node until it is embedded.
-    pub fn add_node_data_only(&self, metadata: NodeMetadata, value: Vec<u8>, _level: u32) -> String {
+    pub fn add_node_data_only(&self, metadata: NodeMetadata, value: Vec<u8>, level: u32) -> String {
+        self.add_node_data_only_with_parent(metadata, value, None, level)
+    }
+
+    /// Add a data-only node and register its stub signature on `parent_uid` so
+    /// tree topology (`children()`, `delete()` child-check, `embed_existing()`)
+    /// remains consistent across embedded and data-only nodes alike.
+    pub(crate) fn add_node_data_only_with_parent(
+        &self,
+        metadata: NodeMetadata,
+        value: Vec<u8>,
+        parent_uid: Option<&str>,
+        _level: u32,
+    ) -> String {
         use sha3::{Sha3_256, Digest as _};
         let mut hasher = Sha3_256::new();
         hasher.update(b"data_only:");
@@ -231,6 +286,11 @@ impl HyperbolicTensorNetwork {
 
         let node = CompressedNode::new(metadata, value);
         self.nodes.insert(unique_id.clone(), node);
+        if let Some(pid) = parent_uid {
+            if let Some(mut parent_node) = self.nodes.get_mut(pid) {
+                parent_node.add_child(GeometricSignature::stub(&unique_id));
+            }
+        }
         // Fresh nodes carry no semantic coords, but bump anyway: free
         // insurance against future insert-with-coords paths.
         self.semantic_index.bump();
@@ -247,7 +307,7 @@ impl HyperbolicTensorNetwork {
                     value: Vec<u8>,
                     parent_signature: Option<&GeometricSignature>,
                     level: u32) -> Option<GeometricSignature> {
-        self.add_node_inner(metadata, value, parent_signature, level, None)
+        self.add_node_inner(metadata, value, parent_signature, level, None, Vec::new(), Vec::new(), None)
     }
 
     /// Add a node with an explicit child_index for deterministic Sarkar reconstruction.
@@ -260,15 +320,45 @@ impl HyperbolicTensorNetwork {
                     parent_signature: Option<&GeometricSignature>,
                     level: u32,
                     child_index: u32) -> Option<GeometricSignature> {
-        self.add_node_inner(metadata, value, parent_signature, level, Some(child_index))
+        self.add_node_inner(metadata, value, parent_signature, level, Some(child_index), Vec::new(), Vec::new(), None)
     }
 
+    /// Upgrade a data-only node to a full embedded node, preserving its
+    /// existing `children` and `semantic_coords` atomically and replacing
+    /// `old_uid` in the parent's child list.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_node_upgraded(
+        &self,
+        metadata: NodeMetadata,
+        value: Vec<u8>,
+        parent_signature: Option<&GeometricSignature>,
+        level: u32,
+        existing_children: Vec<GeometricSignature>,
+        semantic_coords: Vec<u8>,
+        old_uid: &str,
+    ) -> Option<GeometricSignature> {
+        self.add_node_inner(
+            metadata,
+            value,
+            parent_signature,
+            level,
+            None,
+            existing_children,
+            semantic_coords,
+            Some(old_uid),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn add_node_inner(&self,
                     metadata: NodeMetadata,
                     value: Vec<u8>,
                     parent_signature: Option<&GeometricSignature>,
                     level: u32,
-                    child_index_hint: Option<u32>) -> Option<GeometricSignature> {
+                    child_index_hint: Option<u32>,
+                    existing_children: Vec<GeometricSignature>,
+                    semantic_coords: Vec<u8>,
+                    replacing_uid: Option<&str>) -> Option<GeometricSignature> {
         // Q64.64 precision supports depth ≈ 44/τ before sibling separation
         // degrades near the disk boundary. Warn as inserts approach the
         // budget rather than silently losing angular precision.
@@ -374,22 +464,26 @@ impl HyperbolicTensorNetwork {
             // they differ when the probe above had to step past an occupied
             // position. `commit_child_index` takes the max, so for a
             // first-probe hit this is identical to the previous behaviour.
-            self.commit_child_index(&parent_sig.unique_id(), Some(child_index), child_index);
+            self.commit_child_index(parent_sig.id(), Some(child_index), child_index);
         }
 
-        let node = CompressedNode::new(metadata, value);
+        let mut node = CompressedNode::new(metadata, value);
+        node.is_embedded = true;
+        node.metadata_mut().metadata.insert(
+            "_child_index".to_string(),
+            child_index.to_string(),
+        );
+        if !existing_children.is_empty() {
+            node.children = existing_children;
+        }
+        if !semantic_coords.is_empty() {
+            node.set_semantic_coords(semantic_coords);
+        }
         self.nodes.insert(unique_id.clone(), node);
         // Fresh nodes carry no semantic coords, but bump anyway: free
         // insurance against future insert-with-coords paths.
         self.semantic_index.bump();
 
-        // Store child_index in metadata for deterministic snapshot reconstruction
-        if let Some(mut node_ref) = self.nodes.get_mut(&unique_id) {
-            node_ref.metadata_mut().metadata.insert(
-                "_child_index".to_string(),
-                child_index.to_string(),
-            );
-        }
         self.point_map.insert(unique_id.clone(), point.clone());
 
         self.cell_index.insert(&unique_id, &point);
@@ -402,8 +496,12 @@ impl HyperbolicTensorNetwork {
         }
 
         if let Some(parent_sig) = parent_signature {
-            if let Some(mut parent_node) = self.nodes.get_mut(&parent_sig.unique_id()) {
-                parent_node.add_child(signature.clone());
+            if let Some(mut parent_node) = self.nodes.get_mut(parent_sig.id()) {
+                if let Some(old_uid) = replacing_uid {
+                    parent_node.replace_child(old_uid, signature.clone());
+                } else {
+                    parent_node.add_child(signature.clone());
+                }
             }
         }
 
@@ -428,18 +526,18 @@ impl HyperbolicTensorNetwork {
     /// sibling-index sequence gap-free across refused/failed inserts, which
     /// is what makes placement independent of transient failures.
     fn compute_child_placement(&self, parent_signature: &GeometricSignature, child_index_hint: Option<u32>) -> (HyperbolicPoint, u32) {
-        let parent_id = parent_signature.unique_id();
+        let parent_id = parent_signature.id();
         let dimension = self.poincare_disk.dimension();
 
         // Get parent position (root is at origin)
-        let parent_point = self.point_map.get(&parent_id)
+        let parent_point = self.point_map.get(parent_id)
             .map(|r| r.value().clone())
             .unwrap_or_else(|| HyperbolicPoint::origin(dimension));
 
         // Peek the child index: explicit hint (snapshot replay) or the current
         // auto-increment counter. No mutation here.
         let child_index = child_index_hint
-            .unwrap_or_else(|| self.child_counts.get(&parent_id).map(|r| *r.value()).unwrap_or(0));
+            .unwrap_or_else(|| self.child_counts.get(parent_id).map(|r| *r.value()).unwrap_or(0));
 
         // Rainbow bands: siblings fill concentric rings instead of exhausting
         // one circle. Band 0 sits at the classic Sarkar distance τ —
@@ -532,7 +630,42 @@ impl HyperbolicTensorNetwork {
 
     /// Get a node by its signature (returns cloned value).
     pub fn get_node_by_signature(&self, signature: &GeometricSignature) -> Option<CompressedNode> {
-        self.nodes.get(&signature.unique_id()).map(|r| r.value().clone())
+        self.nodes.get(signature.id()).map(|r| r.value().clone())
+    }
+
+    /// Clone only the value bytes of a node by its unique_id (avoids cloning
+    /// metadata, children, and semantic vectors on `Store::get`).
+    pub fn get_node_value(&self, unique_id: &str) -> Option<Vec<u8>> {
+        self.nodes.get(unique_id).map(|r| r.value().value().to_vec())
+    }
+
+    /// Clone only the caller metadata map and content_type of a node.
+    pub(crate) fn get_node_metadata_map(
+        &self,
+        unique_id: &str,
+    ) -> Option<(HashMap<String, String>, Option<String>)> {
+        self.nodes.get(unique_id).map(|r| {
+            let m = r.value().metadata();
+            (m.metadata.clone(), m.content_type.clone())
+        })
+    }
+
+    /// Read node-info fields without cloning payloads or metadata maps.
+    pub(crate) fn get_node_info_parts(
+        &self,
+        unique_id: &str,
+    ) -> Option<(String, usize, Option<String>, u64, u64)> {
+        self.nodes.get(unique_id).map(|r| {
+            let n = r.value();
+            let m = n.metadata();
+            (
+                m.key.clone(),
+                n.value().len(),
+                m.content_type.clone(),
+                m.materialized_at,
+                m.touched_at,
+            )
+        })
     }
 
     /// Update the value of a node by its unique_id.
@@ -593,19 +726,36 @@ impl HyperbolicTensorNetwork {
 
     /// Get the children of a node by its signature (cloned).
     pub fn children_of(&self, signature: &GeometricSignature) -> Vec<CompressedNode> {
-        let node = match self.nodes.get(&signature.unique_id()) {
-            Some(r) => r.value().clone(),
+        let child_sigs: Vec<GeometricSignature> = match self.nodes.get(signature.id()) {
+            Some(r) => r.value().children().to_vec(),
             None => return Vec::new(),
         };
 
-        let mut children = Vec::new();
-        for child_sig in node.children() {
-            if let Some(child) = self.nodes.get(&child_sig.unique_id()) {
+        let mut children = Vec::with_capacity(child_sigs.len());
+        for child_sig in &child_sigs {
+            if let Some(child) = self.nodes.get(child_sig.id()) {
                 children.push(child.value().clone());
             }
         }
 
         children
+    }
+
+    /// Get the keys of all direct children of a node without cloning payloads,
+    /// metadata maps, or semantic vectors.
+    pub(crate) fn child_keys_of(&self, signature: &GeometricSignature) -> Vec<String> {
+        let child_sigs: Vec<GeometricSignature> = match self.nodes.get(signature.id()) {
+            Some(r) => r.value().children().to_vec(),
+            None => return Vec::new(),
+        };
+
+        let mut keys = Vec::with_capacity(child_sigs.len());
+        for child_sig in &child_sigs {
+            if let Some(child) = self.nodes.get(child_sig.id()) {
+                keys.push(child.value().metadata().key.clone());
+            }
+        }
+        keys
     }
 
     /// Get the hyperbolic point for a node (cloned).
@@ -680,7 +830,7 @@ impl HyperbolicTensorNetwork {
 
         // If the root itself was deleted, clear the root signature.
         let mut root = self.root_signature.lock().unwrap_or_else(|e| e.into_inner());
-        if root.as_ref().map(|s| s.unique_id()).as_deref() == Some(unique_id) {
+        if root.as_ref().map(|s| s.id()) == Some(unique_id) {
             *root = None;
         }
     }
@@ -690,8 +840,8 @@ impl HyperbolicTensorNetwork {
     /// Uses the parent's stored point + a τ-based radius to find all nodes
     /// within the Sarkar cone. Radius = 3·τ covers ~3 levels of descendants.
     pub fn find_descendants_spatial(&self, signature: &GeometricSignature) -> Vec<(String, FixedPoint)> {
-        let unique_id = signature.unique_id();
-        let point = match self.point_map.get(&unique_id) {
+        let unique_id = signature.id();
+        let point = match self.point_map.get(unique_id) {
             Some(r) => r.value().clone(),
             None => return Vec::new(),
         };
@@ -701,7 +851,7 @@ impl HyperbolicTensorNetwork {
 
         self.cell_index.within_radius(&point, subtree_radius)
             .into_iter()
-            .filter(|(uid, _)| *uid != unique_id)
+            .filter(|(uid, _)| uid != unique_id)
             .collect()
     }
 
@@ -757,25 +907,39 @@ impl HyperbolicTensorNetwork {
         g_math::fixed_point::imperative::fused::euclidean_distance(&a, &b)
     }
 
+    /// Decode a single semantic dimension without allocating a `Vec`.
+    /// Dimensions past the end of `coords` decode as zero.
+    #[inline]
+    pub fn decode_semantic_dim(coords: &[u8], dim: usize) -> FixedPoint {
+        let start = dim.saturating_mul(16);
+        let end = start.saturating_add(16);
+        if coords.len() >= end {
+            FixedPoint::from_raw(i128::from_le_bytes(
+                coords[start..end].try_into().unwrap(),
+            ))
+        } else {
+            FixedPoint::from_int(0)
+        }
+    }
+
+    /// Decode a dimension slice into an existing buffer, avoiding per-node heap
+    /// allocations on scan paths.
+    #[inline]
+    fn decode_semantic_slice_into(coords: &[u8], dim_range: &Range<usize>, out: &mut Vec<FixedPoint>) {
+        out.clear();
+        for dim in dim_range.clone() {
+            out.push(Self::decode_semantic_dim(coords, dim));
+        }
+    }
+
     /// Decode a dimension slice of a raw Q64.64 coordinate vector.
     ///
     /// Dimensions beyond the end of `coords` decode as zero — short vectors
     /// are zero-extended, matching [`Self::semantic_distance`] semantics.
     pub fn decode_semantic_slice(coords: &[u8], dim_range: &Range<usize>) -> Vec<FixedPoint> {
-        dim_range
-            .clone()
-            .map(|dim| {
-                let start = dim * 16;
-                let end = start + 16;
-                if coords.len() >= end {
-                    FixedPoint::from_raw(i128::from_le_bytes(
-                        coords[start..end].try_into().unwrap(),
-                    ))
-                } else {
-                    FixedPoint::from_int(0)
-                }
-            })
-            .collect()
+        let mut out = Vec::with_capacity(dim_range.end.saturating_sub(dim_range.start));
+        Self::decode_semantic_slice_into(coords, dim_range, &mut out);
+        out
     }
 
     /// Find the k nearest nodes by Euclidean distance in semantic dimension space.
@@ -841,10 +1005,17 @@ impl HyperbolicTensorNetwork {
             return Vec::new();
         }
 
-        // Max-heap of size k on (distance, key): the peek is the current
-        // worst candidate under the same total order the index uses, so
-        // ties at the k-boundary break by key on both paths.
-        let mut heap: BinaryHeap<(FixedPoint, String)> = BinaryHeap::new();
+        // Decode the query once outside the loop and reuse a single scratch
+        // buffer for candidate coordinates. Rank in squared-distance space
+        // (strictly monotone, avoids a fixed-point sqrt per node) and pay the
+        // exact sqrt only on the k surviving winners — matching `MetricVpTree`.
+        let query = Self::decode_semantic_slice(query_coords, dim_range);
+        let mut cand_buf = Vec::with_capacity(query.len());
+
+        // Max-heap of size k on (dist_sq, key, decoded_coords): ties at the
+        // k-boundary break by key, identical to the indexed path.
+        let mut heap: BinaryHeap<(FixedPoint, String, Vec<FixedPoint>)> =
+            BinaryHeap::with_capacity(k + 1);
 
         for entry in self.nodes.iter() {
             let coords = entry.value().semantic_coords();
@@ -854,23 +1025,28 @@ impl HyperbolicTensorNetwork {
                 continue;
             }
 
-            let dist = Self::semantic_distance(query_coords, coords, dim_range);
+            Self::decode_semantic_slice_into(coords, dim_range, &mut cand_buf);
+            let dist_sq =
+                g_math::fixed_point::imperative::fused::euclidean_distance_squared(&query, &cand_buf);
             let key = entry.value().metadata().key.as_str();
 
             if heap.len() < k {
-                heap.push((dist, key.to_string()));
+                heap.push((dist_sq, key.to_string(), cand_buf.clone()));
             } else if let Some(worst) = heap.peek() {
-                if (dist, key) < (worst.0, worst.1.as_str()) {
+                if (dist_sq, key) < (worst.0, worst.1.as_str()) {
                     heap.pop();
-                    heap.push((dist, key.to_string()));
+                    heap.push((dist_sq, key.to_string(), cand_buf.clone()));
                 }
             }
         }
 
-        // Extract and sort ascending by (distance, uid)
+        // Recompute exact distances for the k winners and sort ascending by (distance, key).
         let mut results: Vec<(String, FixedPoint)> = heap
             .into_iter()
-            .map(|(dist, uid)| (uid, dist))
+            .map(|(_, key, pts)| {
+                let d = g_math::fixed_point::imperative::fused::euclidean_distance(&query, &pts);
+                (key, d)
+            })
             .collect();
         results.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         results
@@ -879,7 +1055,8 @@ impl HyperbolicTensorNetwork {
     /// Check if the network has a valid structure.
     ///
     /// Verifies structural invariants across all internal data structures:
-    /// nodes, point_map, child_counts, and the spatial index.
+    /// nodes, point_map, child_counts, and the spatial index. Data-only nodes
+    /// (`!node.is_embedded()`) are allowed to be absent from `point_map`.
     pub fn validate_network(&self) -> bool {
         if self.nodes.is_empty() {
             return false;
@@ -900,15 +1077,16 @@ impl HyperbolicTensorNetwork {
         for entry in self.nodes.iter() {
             let node = entry.value();
             for child_sig in node.children() {
-                if !self.nodes.contains_key(&child_sig.unique_id()) {
+                if !self.nodes.contains_key(child_sig.id()) {
                     return false;
                 }
             }
         }
 
-        // Every node has a point_map entry
+        // Every embedded node has a point_map entry; data-only nodes do not.
         for entry in self.nodes.iter() {
-            if !self.point_map.contains_key(entry.key()) {
+            let has_point = self.point_map.contains_key(entry.key());
+            if entry.value().is_embedded() != has_point {
                 return false;
             }
         }

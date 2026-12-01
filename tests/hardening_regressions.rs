@@ -187,6 +187,152 @@ fn concurrent_sibling_churn_stays_consistent() {
     );
 }
 
+/// Regression: data-only children must appear in `children()` and must block
+/// `remove()` of their parent so they cannot be orphaned.
+#[test]
+fn data_only_children_are_listed_and_prevent_parent_removal() {
+    let store = Store::new();
+    store.put_data_only("/p/child", b"c").unwrap();
+
+    let kids = store.children("/p").unwrap();
+    assert_eq!(kids, vec!["/p/child".to_string()]);
+
+    // Deleting /p while /p/child exists must be refused.
+    assert!(
+        store.remove("/p").is_err(),
+        "deleting a parent with a data-only child must fail instead of orphaning it"
+    );
+    assert!(store.exists("/p"));
+    assert!(store.exists("/p/child"));
+
+    // Mixed: embedded parent + data-only child.
+    store.put("/e", b"e").unwrap();
+    store.put_data_only("/e/lazy", b"l").unwrap();
+    assert_eq!(store.children("/e").unwrap(), vec!["/e/lazy".to_string()]);
+    assert!(store.remove("/e").is_err());
+
+    // After removing the child, removing the parent succeeds.
+    store.remove("/e/lazy").unwrap();
+    store.remove("/e").unwrap();
+    assert!(!store.exists("/e"));
+}
+
+/// Regression: embedding a child under a data-only parent must auto-embed the
+/// parent (so the child is placed at distance tau from the parent, not relative
+/// to the origin), and upgrading a parent via `embed_existing` must preserve
+/// all existing children.
+#[test]
+fn put_under_data_only_parent_and_embed_preserve_topology() {
+    let store = Store::new();
+    store.put_data_only("/a", b"a").unwrap();
+    store.put_data_only("/a/lazy_sib", b"s").unwrap();
+
+    // Embedded put under a data-only parent upgrades /a first.
+    store.put("/a/embedded_child", b"e").unwrap();
+
+    let pos_a = store.position("/a").expect("/a must be auto-embedded");
+    let pos_child = store.position("/a/embedded_child").unwrap();
+    let pa = horon_engine::HyperbolicPoint::from_slice(&pos_a);
+    let pc = horon_engine::HyperbolicPoint::from_slice(&pos_child);
+    let dist = pa.hyperbolic_distance(&pc);
+    assert!(
+        (dist - FixedPoint::from_int(1)).abs() < FixedPoint::from_f64(0.01),
+        "child should sit at distance tau=1 from parent, got {}",
+        dist.to_f64()
+    );
+
+    // Both the pre-existing data-only sibling and the new embedded child survive.
+    let mut kids = store.children("/a").unwrap();
+    kids.sort();
+    assert_eq!(
+        kids,
+        vec![
+            "/a/embedded_child".to_string(),
+            "/a/lazy_sib".to_string()
+        ]
+    );
+    assert!(
+        store.inner().shared_htt().validate(),
+        "mixed embedded + data-only store must pass validate()"
+    );
+}
+
+/// Regression: mutations (`put` update, `set_meta`, `set_semantic`) racing
+/// `embed_existing` on the same key must never be lost during the swap.
+#[test]
+fn embed_existing_never_loses_concurrent_mutations() {
+    use std::sync::Arc;
+    use std::thread;
+
+    for round in 0..25 {
+        let store = Arc::new(Store::new());
+        let key = format!("/r{round}/target");
+        store.put_data_only(&key, b"initial").unwrap();
+
+        let s1 = Arc::clone(&store);
+        let k1 = key.clone();
+        let s2 = Arc::clone(&store);
+        let k2 = key.clone();
+
+        let embedder = thread::spawn(move || {
+            s1.embed_existing(&k1).unwrap();
+        });
+        let writer = thread::spawn(move || {
+            s2.put(&k2, b"updated").unwrap();
+            s2.set_meta(&k2, "tag", "kept").unwrap();
+            s2.set_semantic(&k2, coords1(42.0)).unwrap();
+        });
+
+        embedder.join().unwrap();
+        writer.join().unwrap();
+
+        assert_eq!(store.get(&key).unwrap(), b"updated", "value update lost on round {round}");
+        assert_eq!(
+            store.get_meta(&key).unwrap().get("tag").map(String::as_str),
+            Some("kept"),
+            "metadata update lost on round {round}"
+        );
+        assert_eq!(
+            store.get_semantic(&key).unwrap(),
+            coords1(42.0),
+            "semantic update lost on round {round}"
+        );
+        assert!(store.position(&key).is_ok());
+    }
+}
+
+/// Regression: key normalization must be consistent across every Store method
+/// (including `children()`, trailing slashes, and repeated slashes).
+#[test]
+fn key_normalization_is_consistent_across_api() {
+    let store = Store::new();
+    store.put("a/b/", b"val").unwrap();
+
+    assert!(store.exists("/a/b"));
+    assert!(store.exists("a/b"));
+    assert!(store.exists("/a/b/"));
+    assert!(store.exists("//a///b//"));
+    assert_eq!(store.get("a/b/").unwrap(), b"val");
+    assert_eq!(store.children("a").unwrap(), vec!["/a/b".to_string()]);
+    assert_eq!(store.children("/a/").unwrap(), vec!["/a/b".to_string()]);
+    assert_eq!(store.children("//a//").unwrap(), vec!["/a/b".to_string()]);
+    assert!(store.inner().shared_htt().validate());
+}
+
+/// Regression: `neighbors_semantic` on a missing key must return `NotFound`,
+/// not mask it into `InvalidOperation`.
+#[test]
+fn neighbors_semantic_missing_key_returns_not_found() {
+    use horon_engine::StoreError;
+
+    let store = Store::new();
+    let err = store.neighbors_semantic("/does_not_exist", 3, 0..2).unwrap_err();
+    assert!(
+        matches!(err, StoreError::NotFound(_)),
+        "expected NotFound for missing key, got {err:?}"
+    );
+}
+
 /// Exact fixed-point coordinates from decimal literals.
 fn fp(vals: &[f64]) -> Vec<g_math::fixed_point::Q64_64> {
     vals.iter().map(|&v| g_math::fixed_point::Q64_64::from_f64(v)).collect()

@@ -10,7 +10,7 @@ Per-symbol truth: docblocks (`cargo doc --open`). Code wins over docs.
 Store := in-memory hyperbolic tree-tensor store | Sarkar embedding in the Poincare disk | tree == its own spatial index
 Implements: path-keyed CRUD + spatial k-NN via a computed cell index (radial bands x angular sectors, ring expansion under a proven lower bound) + semantic slice queries via epoch-cached VP-trees
 Maintains: exact spatial answers independent of placement quality; positions are a pure function of the insertion sequence, derived not stored
-Coordinates: g_math Q64.64 fixed point (g_math 0.7.3+, Q64_64); persisted by the horon crate; no I/O of its own
+Coordinates: g_math Q64.64 fixed point (g_math 0.7.6+, Q64_64); persisted by the horon crate; no I/O of its own
 ```
 
 ## ::ANCHOR
@@ -45,7 +45,7 @@ get(key) -> Vec<u8> | remove(key) | exists(key) -> bool
 children(path) -> Vec<String> | list(prefix) -> Vec<String>
 set_meta(key, k, v) | get_meta(key) -> HashMap<String, String>
 set_semantic(key, Vec<u8>) | get_semantic(key) -> Vec<u8>
-  # raw Q64.64 LE, 16 B/dim; all-zero = "not set" sentinel, rejected
+  # raw Q64.64 LE, 16 B/dim; validated for 16-byte alignment (empty = not set; all-zero accepted by engine)
 nearest(&[FixedPoint]) -> (String, FixedPoint)   # exact; cell lookup + ring expansion until a proven bound rules out the rest
 nearest_k(coords, k) -> Vec<(String, FixedPoint)>          # same path, k-ary
 neighbors(key, k) -> Vec<String> | find_within(key, radius) -> Vec<String>
@@ -60,8 +60,9 @@ max_depth() -> u32                               # floor(max_safe_radius / tau);
 
 SemanticDisk::build(&[(&str, usize)]) -> Result<SemanticDisk, StoreError>
   concepts() | concept_of(store, key)            # the miscategorization primitive
-  position_of(store, key) | nearest(store, key, k) | nearest_to_weights(store, &[f64], k)
-  classify_trajectory(..)                        # epochs -> symbolic concept sequence
+  position_of(store, key) -> Option<Vec<FixedPoint>>
+  nearest(store, key, k) | nearest_to_weights(store, &[FixedPoint], k) -> Vec<(String, FixedPoint)>
+  classify_trajectory(start_dim, &[(u64, Vec<FixedPoint>)])   # epochs -> symbolic concept sequence
 ```
 
 ## ::PATTERNS
@@ -82,7 +83,7 @@ CUSTOM_QUERY: impl QueryAdapter -> store.query(adapter, expr)
 
 ```
 GUARANTEE: deterministic results: identical operation sequence, identical output, any platform
-REQUIRES:  g_math 0.7.3+ Q64_64 (Fixed<i128, 64>)
+REQUIRES:  g_math 0.7.6+ Q64_64 (Fixed<i128, 64>)
 ENSURES:   replayable state; ties always break by (distance, key)
 NEVER:     floats in the compute path (owner ruling; API-boundary f64 display values only)
 
@@ -106,15 +107,15 @@ REQUIRES:  semantic-epoch invalidation on coordinate writes, inserts, deletes
 ENSURES:   VP-tree routed results identical to the O(n*d) scan they replace
 NEVER:     serve stale index results across a semantic write
 
-CONSTRAINT: all-zero semantic vector = "not set", rejected on write
-CONSTRAINT: data-only keys have no position and join spatial queries only after embed_existing
-CONSTRAINT: reads are lock-free; writes stripe on the parent (64 stripes); no outer lock
+CONSTRAINT: semantic vectors must be 16-byte aligned (multiple of Q64.64 width); empty = "not set" (all-zero sentinel rule lives in horon, not this crate)
+CONSTRAINT: data-only keys have no position and join spatial queries only after embed_existing (tree hierarchy ops like children/remove see them normally)
+CONSTRAINT: reads are lock-free; writes stripe on normalized path (64 stripes); no outer lock
 ```
 
 ## ::GRAPH
 
 ```
-DEPENDS_ON:   g_math 0.7.3+ (Q64_64 fixed point), dashmap, serde, sha3
+DEPENDS_ON:   g_math 0.7.6+ (Q64_64 fixed point), dashmap, log, sha3, hex
 PROVIDES_TO:  horon (.htt persistence facade re-exports Store, StoreError, SemanticOutlier, SemanticDisk)
 DOCS:         PROOF.md (insertion theorem) | BENCHMARKS.md (measured costs)
               | docs/SEMANTIC_INDEX.md | docs/SEMANTIC_DISK.md | docs/HYPERBOLIC_INDEX.md

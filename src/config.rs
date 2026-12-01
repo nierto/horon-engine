@@ -1,58 +1,35 @@
-//! config.rs - Configuration System for horon-engine storage
-//!
-//! Configuration for the Hyperbolic Tree Tensor (HTT) storage system.
+//! config.rs - Configuration for in-memory horon-engine storage.
 //!
 //! Options for:
 //! - Hyperbolic space dimensionality
-//! - Memory management and caching
-//! - Persistence configuration
+//! - Advisory capacity / cache sizing
+//! - Sarkar embedding scale factor τ
 
 use std::fmt::{self, Debug, Formatter};
 use g_math::fixed_point::Q64_64 as FixedPoint;
 
-/// Configuration for HTT storage.
+/// Configuration for in-memory HTT storage.
 #[derive(Clone)]
 pub struct HTTStorageConfig {
-    /// Dimension of the hyperbolic space
+    /// Dimension of the hyperbolic space (default: 4; structural placement uses 2).
     pub dimension: usize,
-    /// Maximum in-memory nodes before flushing to storage
+    /// Advisory maximum in-memory nodes (reported in stats; store grows unbounded).
     pub max_memory_nodes: usize,
-    /// Cache size for frequently accessed nodes
+    /// Advisory cache size (reported in stats).
     pub cache_size: usize,
-    /// Persistent storage path (if used)
-    pub storage_path: Option<String>,
-    /// Flush interval in seconds (if persistence is enabled)
-    pub flush_interval: u64,
-    /// Whether to optimize on shutdown
-    pub optimize_on_shutdown: bool,
-    /// Sarkar embedding scale factor τ (zero = use default of 1.0)
+    /// Sarkar embedding scale factor τ (zero = use default of 1.0).
     pub tau: FixedPoint,
 }
 
 impl HTTStorageConfig {
     /// Create a new HTT storage configuration.
-    pub fn new(
-        dimension: usize,
-        max_memory_nodes: usize,
-        cache_size: usize,
-        storage_path: Option<String>,
-        flush_interval: u64,
-        optimize_on_shutdown: bool,
-    ) -> Self {
+    pub fn new(dimension: usize, max_memory_nodes: usize, cache_size: usize) -> Self {
         Self {
             dimension,
             max_memory_nodes,
             cache_size,
-            storage_path,
-            flush_interval,
-            optimize_on_shutdown,
             tau: FixedPoint::from_int(0),
         }
-    }
-
-    /// Check if persistence is enabled.
-    pub fn is_persistence_enabled(&self) -> bool {
-        self.storage_path.is_some()
     }
 }
 
@@ -62,9 +39,6 @@ impl Default for HTTStorageConfig {
             dimension: 4,
             max_memory_nodes: 1000,
             cache_size: 100,
-            storage_path: None,
-            flush_interval: 60,
-            optimize_on_shutdown: true,
             tau: FixedPoint::from_int(0),
         }
     }
@@ -76,9 +50,6 @@ impl Debug for HTTStorageConfig {
             .field("dimension", &self.dimension)
             .field("max_memory_nodes", &self.max_memory_nodes)
             .field("cache_size", &self.cache_size)
-            .field("storage_path", &self.storage_path)
-            .field("flush_interval", &self.flush_interval)
-            .field("optimize_on_shutdown", &self.optimize_on_shutdown)
             .field("tau", &self.tau)
             .finish()
     }
@@ -103,33 +74,15 @@ impl HTTStorageConfigBuilder {
         self
     }
 
-    /// Set the maximum in-memory nodes.
+    /// Set the advisory maximum in-memory nodes.
     pub fn max_memory_nodes(mut self, max_memory_nodes: usize) -> Self {
         self.config.max_memory_nodes = max_memory_nodes;
         self
     }
 
-    /// Set the cache size.
+    /// Set the advisory cache size.
     pub fn cache_size(mut self, cache_size: usize) -> Self {
         self.config.cache_size = cache_size;
-        self
-    }
-
-    /// Set the storage path.
-    pub fn storage_path(mut self, storage_path: Option<String>) -> Self {
-        self.config.storage_path = storage_path;
-        self
-    }
-
-    /// Set the flush interval.
-    pub fn flush_interval(mut self, flush_interval: u64) -> Self {
-        self.config.flush_interval = flush_interval;
-        self
-    }
-
-    /// Set optimize on shutdown.
-    pub fn optimize_on_shutdown(mut self, optimize_on_shutdown: bool) -> Self {
-        self.config.optimize_on_shutdown = optimize_on_shutdown;
         self
     }
 
@@ -145,6 +98,12 @@ impl HTTStorageConfigBuilder {
     }
 }
 
+impl Default for HTTStorageConfigBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,9 +115,6 @@ mod tests {
         assert_eq!(config.dimension, 4);
         assert_eq!(config.max_memory_nodes, 1000);
         assert_eq!(config.cache_size, 100);
-        assert_eq!(config.storage_path, None);
-        assert_eq!(config.flush_interval, 60);
-        assert_eq!(config.optimize_on_shutdown, true);
     }
 
     #[test]
@@ -167,29 +123,12 @@ mod tests {
             .dimension(8)
             .max_memory_nodes(2000)
             .cache_size(200)
-            .storage_path(Some("/tmp/htt".to_string()))
-            .flush_interval(120)
-            .optimize_on_shutdown(false)
+            .tau(FixedPoint::from_int(2))
             .build();
 
         assert_eq!(config.dimension, 8);
         assert_eq!(config.max_memory_nodes, 2000);
         assert_eq!(config.cache_size, 200);
-        assert_eq!(config.storage_path, Some("/tmp/htt".to_string()));
-        assert_eq!(config.flush_interval, 120);
-        assert_eq!(config.optimize_on_shutdown, false);
-    }
-
-    #[test]
-    fn test_persistence_enabled() {
-        let config1 = HTTStorageConfigBuilder::new()
-            .storage_path(Some("/tmp/htt".to_string()))
-            .build();
-        assert!(config1.is_persistence_enabled());
-
-        let config2 = HTTStorageConfigBuilder::new()
-            .storage_path(None)
-            .build();
-        assert!(!config2.is_persistence_enabled());
+        assert_eq!(config.tau, FixedPoint::from_int(2));
     }
 }

@@ -35,3 +35,22 @@ jobs:
 
       - name: Test
         run: cargo test
+
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout horon-engine
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain (with wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check wasm32-unknown-unknown (warnings are errors)
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --target wasm32-unknown-unknown --lib

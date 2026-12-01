@@ -87,7 +87,7 @@ miscategorization, visible in geometry and invisible in metadata.
 
 ```toml
 [dependencies]
-horon-engine = "0.6"
+horon-engine = "0.9"
 ```
 
 All arithmetic is [gMath](https://github.com/nierto/gMath) Q64.64 fixed
@@ -263,39 +263,35 @@ Stated plainly, because they affect how you should configure the engine.
   [Horon](https://github.com/nierto/horon), whose `HoronReader` opens a `.htt`
   read-only and unlocked alongside a writer. In-process concurrency is the
   engine's own: every method takes `&self`, reads are lock-free, writes stripe
-  on the parent node, and 8 threads sustain ~4.5M reads/sec — see
+  on the parent node, and 8 threads sustain ~9.2M reads/sec — see
   [Concurrency](#concurrency).
 
 ## Performance
 
-Measured 2026-07 on an i7-7700 (4c/8t) with `GMATH_PROFILE=embedded`. Full
+Measured 2026-12-01 on an i7-7700 (4c/8t) with `g_math 0.7.6` (`Q64_64`). Full
 tables, machine specs, and reproduction commands:
 [BENCHMARKS.md](BENCHMARKS.md).
 
-| Operation | Measured cost | vs 0.5.x |
-|-----------|---------------|----------|
-| `get` | ~0.9 µs | — |
-| `exists` | ~0.1 µs | — |
-| `put` (into an existing populated tree) | ~1.2 µs | — |
-| `put` (fresh flat tree, n ≤ 100) | 46.8–95.6 µs/node | 37–150× |
-| `remove` | 7.9–30.7 µs/op | 25–98× |
-| `nearest` (full API) | 51–99 µs, n = 10…200 | 3–5× |
-| `nearest` at the origin | 7.6 µs | 10.8× |
-| `neighbors` (k = 1…5, full API) | 38–223 µs | 19–55× |
-| `nearest_semantic` (lazy per-slice VP-tree, warm) | ~283 µs at 10k nodes, ~309 µs at 100k, d=8 | — |
-| `nearest_semantic` (first query after a semantic write) | ~1.2 s at 10k nodes; index rebuild, amortizes after ~7 queries | — |
+| Operation | Measured cost | vs 0.6.0 baseline |
+|-----------|---------------|-------------------|
+| `get` (single-threaded / 8 threads) | ~0.28 µs / 9.2M reads/sec | ~3.4× |
+| `put` (into an existing populated tree) | 0.66–0.68 µs | 1.7–1.8× |
+| `put` (fresh flat tree, n ≤ 100) | 7.4–15.4 µs/node | 6.2–6.4× |
+| `remove` | 2.4–3.1 µs/op | 3.2–10× |
+| `nearest` (full API) | 5.3–10.2 µs, n = 10…200 | 8.1–9.7× |
+| `nearest` at the origin | 1.00 µs | 7.6× |
+| `neighbors` (k = 1…5, full API) | 4.9–22.8 µs | 6.3–10.3× |
+| `nearest_semantic` (lazy per-slice VP-tree, warm) | 28.1 µs at 10k nodes, 31.5 µs at 100k, d=8 | 9.8–12.4× |
+| `nearest_semantic` (first query after a semantic write) | 30.4 ms at 10k nodes; index rebuild, amortizes after ~10 queries | 38.4× |
+| `SemanticDisk::nearest` (warm, 10k nodes, k=10) | 27.8 µs | 26.2× |
+| `SemanticDisk::concept_of` | 799 ns | 30.0× |
 
-Structural rows re-measured 2026-08-22 for 0.6.0 on the machine above.
-Semantic rows are unchanged by that release.
-
-Full-API queries pay for exact hyperbolic verification of every surviving
-candidate — that is the guarantee, not an inefficiency. The index's job is to
-make the number of survivors small, and the ring bound is what proves it may
-stop. Concurrent read throughput: ~2.6M reads/sec on 8 threads.
-
-Read the `nearest` comparison honestly: the 0.5.x figure is the cost of an
-answer that was frequently *wrong*, so it measures the replacement of a broken
-thing rather than a tuning win.
+Full-API spatial queries verify every surviving candidate with the exact
+(0-ULP) hyperbolic distance (~2.2 µs per pair) — that is the guarantee, not an
+inefficiency. The cell index keeps the survivor count small, and the ring lower
+bound proves when it may stop. Concurrent throughput on 8 threads: ~9.2M
+reads/sec, ~385k independent-subtree writes/sec, and ~281k nearest-neighbor
+queries/sec.
 
 ## Persistence
 

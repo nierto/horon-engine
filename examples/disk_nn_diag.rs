@@ -69,10 +69,9 @@ fn main() {
     for i in 0..n {
         let key = format!("/c/n{:05}", i);
         if let Ok(Some(p)) = disk.position_of(&store, &key) {
-            let fp: Vec<f32> = p.iter().map(|v| *v as f32).collect();
             entries.push((
                 key,
-                CachedNormPoint::new(horon_engine::HyperbolicPoint::from_f32_slice(&fp)),
+                CachedNormPoint::new(horon_engine::HyperbolicPoint::from_slice(&p)),
             ));
         }
     }

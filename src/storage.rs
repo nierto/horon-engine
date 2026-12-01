@@ -207,8 +207,7 @@ impl HTTStorage {
         trace!("HTTStorage::retrieve - key: {}", key);
 
         let normalized_key = Self::normalize_key(key);
-        let node = self.htt.get(&normalized_key)?;
-        Ok(node.value().to_vec())
+        self.htt.get_value(&normalized_key)
     }
 
     /// Delete data by key.
@@ -224,6 +223,14 @@ impl HTTStorage {
         }
 
         self.htt.delete(&normalized_key)
+    }
+
+    /// List direct children of a path (normalized, zero payload clones).
+    pub fn children(&self, path: &str) -> IntegrationResult<Vec<String>> {
+        trace!("HTTStorage::children - path: {}", path);
+
+        let normalized = Self::normalize_key(path);
+        self.htt.list_child_keys(&normalized)
     }
 
     /// List keys with a prefix.
@@ -255,12 +262,9 @@ impl HTTStorage {
         trace!("HTTStorage::get_metadata - key: {}", key);
 
         let normalized_key = Self::normalize_key(key);
-        let node = self.htt.get(&normalized_key)?;
-        let meta = node.metadata();
-
-        let mut result = meta.metadata.clone();
-        if let Some(ref ct) = meta.content_type {
-            result.insert("content_type".to_string(), ct.clone());
+        let (mut result, content_type) = self.htt.get_metadata_map(&normalized_key)?;
+        if let Some(ct) = content_type {
+            result.insert("content_type".to_string(), ct);
         }
 
         Ok(result)
@@ -269,15 +273,15 @@ impl HTTStorage {
     /// Everything the engine knows about a node that the caller did not set.
     pub fn get_node_info(&self, key: &str) -> IntegrationResult<NodeInfo> {
         let normalized_key = Self::normalize_key(key);
-        let node = self.htt.get(&normalized_key)?;
-        let meta = node.metadata();
+        let (key, size, content_type, materialized_at, touched_at) =
+            self.htt.get_node_info_parts(&normalized_key)?;
 
         Ok(NodeInfo {
-            key: meta.key.clone(),
-            size: node.value().len(),
-            content_type: meta.content_type.clone(),
-            materialized_at: meta.materialized_at,
-            touched_at: meta.touched_at,
+            key,
+            size,
+            content_type,
+            materialized_at,
+            touched_at,
         })
     }
 
@@ -374,16 +378,9 @@ impl HTTStorage {
 
     /// Find the nearest stored node to an arbitrary point in the Poincaré disk.
     ///
-    /// The power-diagram grid supplies candidates in O(1); the answer is
-    /// then decided by hyperbolic distance against the VP-tree's candidate
-    /// as well, so the result is the true nearest node.
-    ///
-    /// **Complexity**: O(log n). The grid alone cannot decide the query —
-    /// it holds one owner per tile, and Sarkar placement drives power cells
-    /// below tile size within a few levels, so a grid hit may name a node
-    /// that is not nearest.
-    /// Coordinates are in f32 (user-facing boundary); converted internally to FixedPoint.
-    /// Returns (path, hyperbolic_distance_as_FixedPoint).
+    /// Answered exactly by the cell index: rings expand outward until a proven
+    /// lower bound rules out every unvisited cell. Coordinates are `Q64_64`
+    /// fixed point; returns `(path, hyperbolic_distance)`.
     pub fn nearest_neighbor_point(&self, coords: &[FixedPoint]) -> IntegrationResult<(String, FixedPoint)> {
         self.validate_query_coords(coords)?;
         let query = super::hyperbolic_geometry::HyperbolicPoint::from_slice(coords);
@@ -466,13 +463,29 @@ impl HTTStorage {
         stats
     }
 
-    /// Normalize a key to have a leading '/'.
+    /// Normalize a key to canonical slash-delimited form:
+    /// - ensures a leading `'/'`
+    /// - collapses repeated `'/'` (`"//a///b"` → `"/a/b"`)
+    /// - strips trailing `'/'` (`"/a/b/"` → `"/a/b"`, while `"/"` stays `"/"`)
+    ///
+    /// Matches `DefaultPathOps` segmentation so `find_missing_ancestors` and
+    /// `parent_path` always agree.
     fn normalize_key(key: &str) -> String {
-        if !key.starts_with('/') {
-            format!("/{}", key)
-        } else {
-            key.to_string()
+        if key == "/" {
+            return "/".to_string();
         }
+        if key.starts_with('/') && !key.ends_with('/') && !key.contains("//") {
+            return key.to_string();
+        }
+        let mut out = String::with_capacity(key.len() + 1);
+        for seg in key.split('/').filter(|s| !s.is_empty()) {
+            out.push('/');
+            out.push_str(seg);
+        }
+        if out.is_empty() {
+            out.push('/');
+        }
+        out
     }
 }
 

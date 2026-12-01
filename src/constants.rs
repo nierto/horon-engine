@@ -3,6 +3,7 @@
 //! All constants are constructed as exact rational values using
 //! FixedPoint integer division. No floats are used.
 
+use std::sync::OnceLock;
 use g_math::fixed_point::Q64_64 as FixedPoint;
 
 /// Below this many nodes, `nearest_semantic` stays on the brute-force scan:
@@ -22,13 +23,17 @@ pub const OUTLIER_MIN_POPULATION: usize = 5;
 /// its average distance to this many nearest peers (capped at population−1).
 pub const OUTLIER_KNN: usize = 10;
 
-/// 0.5 = 1/2
+/// 0.5 = 1/2 (exact power of two in Q64.64: `2^63`).
 #[inline]
 pub fn half() -> FixedPoint {
-    FixedPoint::from_int(1) / FixedPoint::from_int(2)
+    FixedPoint::from_raw(1i128 << 63)
 }
 
 /// Largest norm/ratio the model represents: `1 − 10⁻¹²`.
+///
+/// Cached via `OnceLock` so hot paths (`hyperbolic_ratio_sq`, `ensure_in_disk`,
+/// `clamp_ratio`) never re-parse the decimal string. Bit-identical to
+/// `FixedPoint::from_str("0.999999999999")`.
 ///
 /// This bounds the greatest expressible hyperbolic distance at
 /// `2·atanh(1 − 10⁻¹²) ≈ 28.3`, which with the default τ = 1 is roughly 27
@@ -36,45 +41,63 @@ pub fn half() -> FixedPoint {
 /// one: `atanh`/`tanh` round-trip at 0 ULP out to `1 − 10⁻¹⁸`, and `1 − r²`
 /// stays representable until about `1 − 10⁻¹⁹`, so this sits six orders of
 /// magnitude clear of the floor.
-///
-/// It was 0.99 until 2026-07-30, which capped distance at 5.29 — about seven
-/// levels — and, worse, made `ensure_in_disk` collapse anything deeper back
-/// onto this value, so norms cycled instead of growing. See
-/// `docs/HYPERBOLIC_INDEX.md`.
 #[inline]
 pub fn near_boundary() -> FixedPoint {
-    FixedPoint::from_str("0.999999999999")
+    static VAL: OnceLock<FixedPoint> = OnceLock::new();
+    *VAL.get_or_init(|| FixedPoint::from_str("0.999999999999"))
+}
+
+/// `near_boundary()²`, cached once for squared-ratio proxy clamping.
+#[inline]
+pub fn near_boundary_sq() -> FixedPoint {
+    static VAL: OnceLock<FixedPoint> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        let nb = near_boundary();
+        nb * nb
+    })
 }
 
 /// 0.99999 = 99999/100000 — tanh saturation bound
 #[inline]
 pub fn near_one() -> FixedPoint {
-    FixedPoint::from_int(99999) / FixedPoint::from_int(100000)
+    static VAL: OnceLock<FixedPoint> = OnceLock::new();
+    *VAL.get_or_init(|| FixedPoint::from_int(99999) / FixedPoint::from_int(100000))
 }
 
 /// 0.0001 = 1/10000 — standard epsilon for near-zero checks
 #[inline]
 pub fn epsilon() -> FixedPoint {
-    FixedPoint::from_int(1) / FixedPoint::from_int(10000)
+    static VAL: OnceLock<FixedPoint> = OnceLock::new();
+    *VAL.get_or_init(|| FixedPoint::from_int(1) / FixedPoint::from_int(10000))
 }
 
 /// 0.00001 = 1/100000 — small epsilon for origin detection
 #[inline]
 pub fn small_epsilon() -> FixedPoint {
-    FixedPoint::from_int(1) / FixedPoint::from_int(100000)
+    static VAL: OnceLock<FixedPoint> = OnceLock::new();
+    *VAL.get_or_init(|| FixedPoint::from_int(1) / FixedPoint::from_int(100000))
+}
+
+/// `small_epsilon()²`, cached once for origin squared-norm checks.
+#[inline]
+pub fn small_epsilon_sq() -> FixedPoint {
+    static VAL: OnceLock<FixedPoint> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        let e = small_epsilon();
+        e * e
+    })
 }
 
 /// How close to the boundary a point may sit before it is projected back in:
 /// `ensure_in_disk` rescales when `1 − ‖p‖² < 10⁻¹²`.
 ///
-/// Matched to [`near_boundary`] so a rescaled point lands *inside* the
-/// margin and does not immediately re-trigger. Was 1/1000, which fired at
-/// ‖p‖ ≈ 0.9995 — reachable by depth 8 — and rescaled all the way back to
-/// 0.99, producing an observable 4-cycle in the norms
-/// (0.99 → 0.9963 → 0.9986 → 0.9995 → 0.99) rather than a depth limit.
+/// Cached via `OnceLock` so `HyperbolicPoint::new` never re-parses the decimal
+/// string. Matched to [`near_boundary`] so a rescaled point lands *inside* the
+/// margin and does not immediately re-trigger.
 #[inline]
 pub fn boundary_margin() -> FixedPoint {
-    FixedPoint::from_str("0.000000000001")
+    static VAL: OnceLock<FixedPoint> = OnceLock::new();
+    *VAL.get_or_init(|| FixedPoint::from_str("0.000000000001"))
 }
 
 /// Below this, the Möbius denominator `|1 − p̄q|²` is treated as degenerate.
@@ -146,12 +169,15 @@ pub fn safe_radius_slack() -> FixedPoint {
 /// `1 − ‖p‖²` at [`max_safe_radius`] plus [`safe_radius_slack`], as a
 /// squared-norm test.
 ///
-/// Checking the radius directly would need `artanh` (16 µs) on every insert;
-/// this is one subtraction and a compare. `1 − tanh²(21/2) ≈ 3.03e-9`.
+/// Cached via `OnceLock` so inserts do not re-evaluate `tanh` on every `put()`.
+/// `1 − tanh²(21/2) ≈ 3.03e-9`.
 #[inline]
 pub fn min_safe_disk_gap() -> FixedPoint {
-    let edge = ((max_safe_radius() + safe_radius_slack()) / FixedPoint::from_int(2)).tanh();
-    FixedPoint::from_int(1) - edge * edge
+    static VAL: OnceLock<FixedPoint> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        let edge = ((max_safe_radius() + safe_radius_slack()) / FixedPoint::from_int(2)).tanh();
+        FixedPoint::from_int(1) - edge * edge
+    })
 }
 
 /// The largest node degree for which `PROOF.md`'s Delaunay hypothesis holds
@@ -189,23 +215,26 @@ pub fn floor_to_u32_saturating(x: FixedPoint) -> u32 {
     (x.raw() >> 64).clamp(0, u32::MAX as i128) as u32
 }
 
-/// Pi, parsed from string for maximum precision
+/// Pi, parsed once from string for maximum precision and cached.
 #[inline]
 pub fn pi() -> FixedPoint {
-    // 20 digits of pi — enough for any gMath profile
-    FixedPoint::from_str("3.14159265358979323846")
+    static VAL: OnceLock<FixedPoint> = OnceLock::new();
+    *VAL.get_or_init(|| FixedPoint::from_str("3.14159265358979323846"))
 }
 
-/// Two * pi
+/// Two * pi, cached once.
 #[inline]
 pub fn two_pi() -> FixedPoint {
-    FixedPoint::from_int(2) * pi()
+    static VAL: OnceLock<FixedPoint> = OnceLock::new();
+    *VAL.get_or_init(|| FixedPoint::from_int(2) * pi())
 }
 
-/// Golden angle = pi * (3 - sqrt(5))
+/// Golden angle = pi * (3 - sqrt(5)), computed once and cached so `put()`
+/// never re-runs `sqrt(5)` or string parsing.
 #[inline]
 pub fn golden_angle() -> FixedPoint {
-    pi() * (FixedPoint::from_int(3) - FixedPoint::from_int(5).sqrt())
+    static VAL: OnceLock<FixedPoint> = OnceLock::new();
+    *VAL.get_or_init(|| pi() * (FixedPoint::from_int(3) - FixedPoint::from_int(5).sqrt()))
 }
 
 /// Safe atanh: clamps input to (-0.99, 0.99) then calls gMath's .atanh()

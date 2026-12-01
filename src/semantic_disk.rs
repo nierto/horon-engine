@@ -1,38 +1,36 @@
 //! Semantic disk — taxonomy-embedded meaning space (E+D design).
 //!
-//! Design: `docs/SEMANTIC_DISK.md` (ratified 2026-07-11). The domain's
-//! concept taxonomy — derived from structure within the data (a category
-//! tree, a directory tree) — is Sarkar-embedded into its own Poincaré disk
-//! by inserting the concept paths into a private [`Store`]. Every data
-//! node's position in that disk is a **pure function** of its affinity
-//! dimensions: the weighted Klein barycenter (Einstein midpoint) of the
-//! concept anchors. Nothing is stored; the position can never disagree
-//! with the dims; and because the mapping is deterministic, an epoch
-//! record of the dims replays the node's path through meaning-space
-//! bit-identically.
+//! Design: `docs/SEMANTIC_DISK.md`. The domain's concept taxonomy — derived
+//! from structure within the data (a category tree, a directory tree) — is
+//! Sarkar-embedded into its own Poincaré disk by inserting the concept paths
+//! into a private [`Store`]. Every data node's position in that disk is a
+//! **pure function** of its affinity dimensions: the weighted Klein barycenter
+//! (Einstein midpoint) of the concept anchors. Nothing is stored; the position
+//! can never disagree with the dims; and because the mapping is deterministic
+//! in Q64.64 fixed point, an epoch record of the dims replays the node's path
+//! through meaning-space bit-identically.
 //!
 //! Three query families fall out:
 //! - [`SemanticDisk::concept_of`] — which concept does this node belong to
 //!   *right now* (hyperbolic Voronoi cell location among the anchors;
-//!   constant in data-node count). Compared with the node's storage path,
-//!   this is miscategorization detection as a primitive.
+//!   constant in data-node count, evaluated directly in Klein space without a
+//!   Klein → Poincaré → Klein round-trip). Compared with the node's storage
+//!   path, this is miscategorization detection as a primitive.
 //! - [`SemanticDisk::nearest`] — k nearest data nodes in meaning-space
-//!   (hyperbolic distance between derived positions; the semantic index's metric tree with
-//!   [`crate::metric_tree::HyperbolicMetric`], epoch-cached).
+//!   (hyperbolic distance between derived positions; the semantic index's
+//!   metric tree with [`crate::metric_tree::HyperbolicMetric`], cached per
+//!   `(store_id, semantic_epoch)`).
 //! - [`SemanticDisk::classify_trajectory`] — a temporal trajectory readout
 //!   pushed through the anchor cells: a moving point becomes a sequence of
 //!   discrete meaning-states across epochs.
 //!
-//! The disk is a standalone object the application owns (anchors are few —
-//! dozens, not thousands — so building one is cheap). `Store` gains no new
-//! state. The (concept path ↔ affinity dim) mapping is **calibration**:
-//! fixed for a dataset's life, like the dimensional schema itself.
+//! All coordinates, weights, and distances are `g_math` `Q64_64` fixed point —
+//! no floats anywhere in the API or compute path.
 
 use std::sync::{Arc, Mutex};
 
-use g_math::fixed_point::Q64_64 as FixedPoint;
+use g_math::fixed_point::{FixedVector, Q64_64 as FixedPoint};
 
-use crate::hyperbolic_geometry::HyperbolicPoint;
 use crate::klein::{self, KleinPoint};
 use crate::metric_tree::{CachedNormPoint, HyperbolicMetric, MetricVpTree};
 use crate::store::{Store, StoreError};
@@ -46,9 +44,16 @@ struct Anchor {
     site: KleinPoint,
     /// Cached Einstein-midpoint factor γ = 1/√(1−‖site‖²): the barycenter
     /// needs it per (node × anchor), and it never changes — caching it
-    /// removes every sqrt from position derivation (measured: ~75 µs/node
-    /// → ~5 µs/node at 5 anchors).
+    /// removes every sqrt from position derivation.
     gamma: FixedPoint,
+}
+
+/// Cache key combining store identity and semantic epoch so a single
+/// `SemanticDisk` shared across multiple `Store` instances never aliases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CacheTag {
+    store_id: u64,
+    epoch: u64,
 }
 
 /// The taxonomy-embedded meaning space (see module docs).
@@ -58,10 +63,9 @@ pub struct SemanticDisk {
     /// store used to place them is dropped after build — the anchor sites
     /// are the complete geometry.
     anchors: Vec<Anchor>,
-    /// Derived-position NN index, tagged with the data store's semantic
-    /// epoch it was built at (the semantic index's invalidation model). Entries cache
-    /// their squared norms so the proxy search never pays a sqrt.
-    cache: Mutex<Option<(u64, Arc<MetricVpTree<CachedNormPoint>>)>>,
+    /// Derived-position NN index, tagged with `(store_id, semantic_epoch)`.
+    /// Entries cache their squared norms so the proxy search never pays a sqrt.
+    cache: Mutex<Option<(CacheTag, Arc<MetricVpTree<CachedNormPoint>>)>>,
 }
 
 impl SemanticDisk {
@@ -129,10 +133,18 @@ impl SemanticDisk {
                 crate::constants::small_epsilon()
             };
             let gamma = one / radicand.sqrt();
-            anchors.push(Anchor { path, dim, site, gamma });
+            anchors.push(Anchor {
+                path,
+                dim,
+                site,
+                gamma,
+            });
         }
 
-        Ok(Self { anchors, cache: Mutex::new(None) })
+        Ok(Self {
+            anchors,
+            cache: Mutex::new(None),
+        })
     }
 
     /// The mapped concept paths, in canonical (sorted) order.
@@ -140,20 +152,24 @@ impl SemanticDisk {
         self.anchors.iter().map(|a| a.path.as_str()).collect()
     }
 
-    /// A node's derived position in the concept disk, as f64 Poincaré
+    /// A node's derived position in the concept disk, as Q64.64 Poincaré
     /// coordinates. `Ok(None)` when the node has no positive affinity on
     /// any mapped dim (no concept position — same convention as empty
     /// semantic coords).
-    pub fn position_of(&self, store: &Store, key: &str) -> Result<Option<Vec<f64>>, StoreError> {
+    pub fn position_of(
+        &self,
+        store: &Store,
+        key: &str,
+    ) -> Result<Option<Vec<FixedPoint>>, StoreError> {
         Ok(self
-            .derive_from_coords(&store.get_semantic(key)?)
-            .map(|p| p.coords().iter().map(|c| c.to_f64()).collect()))
+            .derive_klein_from_coords(&store.get_semantic(key)?)
+            .map(|k| klein::klein_to_poincare(&k).coords().iter().copied().collect()))
     }
 
     /// Which concept a node belongs to **right now**: the anchor whose
     /// hyperbolic Voronoi cell contains the node's derived position.
     /// Constant in data-node count (linear only in the anchor count —
-    /// dozens).
+    /// dozens), evaluated directly in Klein coordinates with no square root.
     /// `Ok(None)` when the node has no concept position.
     ///
     /// Compared against the node's storage path, this is the
@@ -161,43 +177,46 @@ impl SemanticDisk {
     /// `/trauma`.
     pub fn concept_of(&self, store: &Store, key: &str) -> Result<Option<String>, StoreError> {
         Ok(self
-            .derive_from_coords(&store.get_semantic(key)?)
-            .and_then(|p| self.classify_point(&p)))
+            .derive_klein_from_coords(&store.get_semantic(key)?)
+            .and_then(|k| self.classify_klein(&k)))
     }
 
-    /// The k data nodes nearest to `key` in the concept disk (hyperbolic
-    /// distance between derived positions), excluding `key` itself.
+    /// The k data nodes nearest to `key` in the concept disk (exact Q64.64
+    /// hyperbolic distance between derived positions), excluding `key` itself.
     /// Sorted ascending by `(distance, key)`.
     pub fn nearest(
         &self,
         store: &Store,
         key: &str,
         k: usize,
-    ) -> Result<Vec<(String, f64)>, StoreError> {
-        let Some(query) = self.derive_from_coords(&store.get_semantic(key)?) else {
+    ) -> Result<Vec<(String, FixedPoint)>, StoreError> {
+        let Some(klein_pos) = self.derive_klein_from_coords(&store.get_semantic(key)?) else {
             return Err(StoreError::InvalidOperation(format!(
                 "{} has no concept position (no positive affinity on any mapped dim)",
                 key
             )));
         };
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let query = klein::klein_to_poincare(&klein_pos);
         let index = self.index(store)?;
         Ok(index
             .knn(&CachedNormPoint::new(query), k + 1, &HyperbolicMetric)
             .into_iter()
             .filter(|(id, _)| id != key)
             .take(k)
-            .map(|(id, d)| (id, d.to_f64()))
             .collect())
     }
 
-    /// The k data nodes nearest to an explicit affinity-weight vector
+    /// The k data nodes nearest to an explicit Q64.64 affinity-weight vector
     /// (one weight per mapped concept, in [`Self::concepts`] order).
     pub fn nearest_to_weights(
         &self,
         store: &Store,
-        weights: &[f64],
+        weights: &[FixedPoint],
         k: usize,
-    ) -> Result<Vec<(String, f64)>, StoreError> {
+    ) -> Result<Vec<(String, FixedPoint)>, StoreError> {
         if weights.len() != self.anchors.len() {
             return Err(StoreError::InvalidOperation(format!(
                 "expected {} weights (one per mapped concept), got {}",
@@ -205,26 +224,24 @@ impl SemanticDisk {
                 weights.len()
             )));
         }
-        let fixed: Vec<FixedPoint> = weights.iter().map(|w| FixedPoint::from_f64(*w)).collect();
-        let Some(query) = self.derive_from_weights(&fixed) else {
+        let Some(klein_pos) = self.derive_klein_from_weights(weights) else {
             return Err(StoreError::InvalidOperation(
                 "no positive weight supplied — the query has no concept position".to_string(),
             ));
         };
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let query = klein::klein_to_poincare(&klein_pos);
         let index = self.index(store)?;
-        Ok(index
-            .knn(&CachedNormPoint::new(query), k, &HyperbolicMetric)
-            .into_iter()
-            .map(|(id, d)| (id, d.to_f64()))
-            .collect())
+        Ok(index.knn(&CachedNormPoint::new(query), k, &HyperbolicMetric))
     }
 
     /// Push a temporal trajectory readout through the anchor cells: for each
-    /// `(epoch, coords)` sample — the shape `HttHistory::trajectory`
-    /// returns — classify the derived position, yielding the node's
+    /// `(epoch, coords)` sample — the shape a history trajectory returns —
+    /// classify the derived Klein position directly, yielding the node's
     /// **symbolic trajectory** (`(epoch, concept)` pairs). Samples whose
-    /// weights are all non-positive are omitted (no position at that
-    /// epoch).
+    /// weights are all non-positive are omitted (no position at that epoch).
     ///
     /// `sample_dim_start` is the first dimension index the samples cover
     /// (the `dim_range.start` the trajectory was read with); mapped dims
@@ -232,23 +249,25 @@ impl SemanticDisk {
     pub fn classify_trajectory(
         &self,
         sample_dim_start: usize,
-        samples: &[(u64, Vec<f64>)],
+        samples: &[(u64, Vec<FixedPoint>)],
     ) -> Vec<(u64, String)> {
+        let zero = FixedPoint::from_int(0);
+        let mut weights = Vec::with_capacity(self.anchors.len());
         samples
             .iter()
             .filter_map(|(epoch, values)| {
-                let weights: Vec<FixedPoint> = self
-                    .anchors
-                    .iter()
-                    .map(|a| {
-                        a.dim
-                            .checked_sub(sample_dim_start)
-                            .and_then(|i| values.get(i))
-                            .map_or(FixedPoint::from_int(0), |v| FixedPoint::from_f64(*v))
-                    })
-                    .collect();
-                let point = self.derive_from_weights(&weights)?;
-                self.classify_point(&point).map(|c| (*epoch, c))
+                weights.clear();
+                for a in &self.anchors {
+                    let w = a
+                        .dim
+                        .checked_sub(sample_dim_start)
+                        .and_then(|i| values.get(i))
+                        .copied()
+                        .unwrap_or(zero);
+                    weights.push(w);
+                }
+                let klein_pos = self.derive_klein_from_weights(&weights)?;
+                self.classify_klein(&klein_pos).map(|c| (*epoch, c))
             })
             .collect()
     }
@@ -257,83 +276,89 @@ impl SemanticDisk {
     // Internals
     // -----------------------------------------------------------------------
 
-    /// Decode a node's mapped affinity dims from raw semantic bytes and
-    /// derive its concept-disk position.
-    fn derive_from_coords(&self, coords: &[u8]) -> Option<HyperbolicPoint> {
+    /// Decode a node's mapped affinity dims directly from raw semantic bytes
+    /// (no per-anchor `Vec` allocations) and derive its Klein-disk barycenter.
+    fn derive_klein_from_coords(&self, coords: &[u8]) -> Option<KleinPoint> {
         if coords.is_empty() {
             return None;
         }
-        let weights: Vec<FixedPoint> = self
-            .anchors
-            .iter()
-            .map(|a| {
-                HyperbolicTensorNetwork::decode_semantic_slice(coords, &(a.dim..a.dim + 1))[0]
-            })
-            .collect();
-        self.derive_from_weights(&weights)
-    }
-
-    /// Weighted Klein barycenter of the anchors (negatives ignored),
-    /// using the cached per-anchor γ factors — no sqrt per node. Same
-    /// formula as [`klein::weighted_barycenter`] (property-tested there);
-    /// `None` when no weight is positive.
-    fn derive_from_weights(&self, weights: &[FixedPoint]) -> Option<HyperbolicPoint> {
         let zero = FixedPoint::from_int(0);
         let one = FixedPoint::from_int(1);
         let mut denom = zero;
-        let mut numer: Option<g_math::fixed_point::FixedVector<FixedPoint>> = None;
-        for (a, w) in self.anchors.iter().zip(weights) {
-            if *w <= zero {
+        let mut numer: Option<FixedVector<FixedPoint>> = None;
+
+        for a in &self.anchors {
+            let w = HyperbolicTensorNetwork::decode_semantic_dim(coords, a.dim);
+            if w <= zero {
                 continue;
             }
-            let coeff = *w * a.gamma;
+            let coeff = w * a.gamma;
             let dim = a.site.dimension();
-            let acc = numer.get_or_insert_with(|| g_math::fixed_point::FixedVector::new(dim));
+            let acc = numer.get_or_insert_with(|| FixedVector::new(dim));
             for i in 0..dim {
                 acc[i] += a.site.coords[i] * coeff;
             }
             denom += coeff;
         }
+
         let numer = numer?;
         if denom <= zero {
             return None;
         }
         let inv = one / denom;
         let dim = numer.len();
-        let mut coords = g_math::fixed_point::FixedVector::new(dim);
+        let mut out = FixedVector::new(dim);
         for i in 0..dim {
-            coords[i] = numer[i] * inv;
+            out[i] = numer[i] * inv;
         }
-        Some(klein::klein_to_poincare(&KleinPoint::new(coords)))
+        Some(KleinPoint::new(out))
     }
 
-    /// Hyperbolic Voronoi cell location among the anchor sites.
-    ///
-    /// The cell of anchor *i* is `{x : d_H(x, k_i) ≤ d_H(x, k_j) ∀ j}`. In
-    /// Klein coordinates
+    /// Weighted Klein barycenter of the anchors (negatives ignored), using
+    /// the cached per-anchor γ factors — no sqrt per node.
+    fn derive_klein_from_weights(&self, weights: &[FixedPoint]) -> Option<KleinPoint> {
+        let zero = FixedPoint::from_int(0);
+        let one = FixedPoint::from_int(1);
+        let mut denom = zero;
+        let mut numer: Option<FixedVector<FixedPoint>> = None;
+
+        for (a, &w) in self.anchors.iter().zip(weights) {
+            if w <= zero {
+                continue;
+            }
+            let coeff = w * a.gamma;
+            let dim = a.site.dimension();
+            let acc = numer.get_or_insert_with(|| FixedVector::new(dim));
+            for i in 0..dim {
+                acc[i] += a.site.coords[i] * coeff;
+            }
+            denom += coeff;
+        }
+
+        let numer = numer?;
+        if denom <= zero {
+            return None;
+        }
+        let inv = one / denom;
+        let dim = numer.len();
+        let mut out = FixedVector::new(dim);
+        for i in 0..dim {
+            out[i] = numer[i] * inv;
+        }
+        Some(KleinPoint::new(out))
+    }
+
+    /// Hyperbolic Voronoi cell location among the anchor sites, evaluated
+    /// directly in Klein coordinates:
     ///
     /// ```text
-    /// cosh d_H(x, k_i) = (1 − ⟨x, k_i⟩) · γ_i / √(1 − ‖x‖²),   γ_i = 1/√(1 − ‖k_i‖²)
+    /// argmin_i (1 − ⟨x, k_i⟩) · γ_i,   γ_i = 1/√(1 − ‖k_i‖²)
     /// ```
     ///
-    /// and the `√(1 − ‖x‖²)` factor is common to every anchor, so the cell is
-    /// decided by `argmin_i (1 − ⟨x, k_i⟩)·γ_i` — the Nielsen affine
-    /// reduction of the hyperbolic Voronoi diagram, reusing the same cached
-    /// γ the barycenter already needs. One dot product per anchor: no sqrt,
-    /// no division, the same cost class as the Euclidean power distance it
-    /// replaced, and exact for **any** anchor placement.
-    ///
-    /// Anchors sitting at unequal Klein norms — which is every nested
-    /// taxonomy, since Sarkar places deeper concepts further out — are why
-    /// this has to be the true reduction. Scoring them by
-    /// `‖x − k_i‖² − (1 − ‖k_i‖²)` instead agrees with `d_H` only when all
-    /// γ_i are equal (a flat, single-depth spec); otherwise a shallow anchor
-    /// can swallow a deeper anchor's own site, breaking single-anchor
-    /// identity.
-    ///
-    /// Ties keep the first anchor in canonical path order (deterministic).
-    fn classify_point(&self, point: &HyperbolicPoint) -> Option<String> {
-        let query = klein::poincare_to_klein(point);
+    /// One dot product per anchor: no sqrt, no division, no Poincaré
+    /// round-trip, and exact for any nested taxonomy. Ties keep the first
+    /// anchor in canonical path order (deterministic).
+    fn classify_klein(&self, query: &KleinPoint) -> Option<String> {
         let one = FixedPoint::from_int(1);
         let mut best: Option<(usize, FixedPoint)> = None;
         for (i, a) in self.anchors.iter().enumerate() {
@@ -349,35 +374,42 @@ impl SemanticDisk {
         best.map(|(i, _)| self.anchors[i].path.clone())
     }
 
-    /// The derived-position NN index, rebuilt lazily when the data store's
-    /// semantic epoch has advanced (the semantic index's invalidation model, one layer up).
+    /// The derived-position NN index, rebuilt lazily when either the store
+    /// identity or its semantic epoch changes.
     fn index(&self, store: &Store) -> Result<Arc<MetricVpTree<CachedNormPoint>>, StoreError> {
-        let epoch = store.semantic_epoch();
+        let tag = CacheTag {
+            store_id: store.store_id(),
+            epoch: store.semantic_epoch(),
+        };
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((tagged, tree)) = cache.as_ref() {
-                if *tagged == epoch {
+                if *tagged == tag {
                     return Ok(Arc::clone(tree));
                 }
             }
         }
 
         // Build outside the lock (racing builders produce identical trees).
-        let build_epoch = store.semantic_epoch();
+        let build_tag = CacheTag {
+            store_id: store.store_id(),
+            epoch: store.semantic_epoch(),
+        };
         let mut keys = store.list("/")?;
         keys.sort();
         let entries: Vec<(String, CachedNormPoint)> = keys
             .into_iter()
             .filter_map(|key| {
                 let coords = store.get_semantic(&key).ok()?;
-                let point = self.derive_from_coords(&coords)?;
+                let klein_pos = self.derive_klein_from_coords(&coords)?;
+                let point = klein::klein_to_poincare(&klein_pos);
                 Some((key, CachedNormPoint::new(point)))
             })
             .collect();
         let tree = Arc::new(MetricVpTree::build(entries, &HyperbolicMetric));
 
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        *cache = Some((build_epoch, Arc::clone(&tree)));
+        *cache = Some((build_tag, Arc::clone(&tree)));
         Ok(tree)
     }
 }
@@ -416,7 +448,10 @@ mod tests {
         assert_eq!(normalize_concept_path("trauma"), "/trauma");
         assert_eq!(normalize_concept_path("/a/b/"), "/a/b");
         assert_eq!(ancestors_of("/a"), Vec::<String>::new());
-        assert_eq!(ancestors_of("/a/b/c"), vec!["/a".to_string(), "/a/b".to_string()]);
+        assert_eq!(
+            ancestors_of("/a/b/c"),
+            vec!["/a".to_string(), "/a/b".to_string()]
+        );
     }
 
     #[test]
@@ -430,10 +465,11 @@ mod tests {
     fn anchors_are_sorted_and_embedded() {
         let disk = SemanticDisk::build(&[("/zeta", 18), ("/alpha", 16), ("/mid", 17)]).unwrap();
         assert_eq!(disk.concepts(), vec!["/alpha", "/mid", "/zeta"]);
-        // Anchors are distinct embedded sites.
         for w in disk.anchors.windows(2) {
-            assert!(w[0].site.coords[0] != w[1].site.coords[0]
-                || w[0].site.coords[1] != w[1].site.coords[1]);
+            assert!(
+                w[0].site.coords[0] != w[1].site.coords[0]
+                    || w[0].site.coords[1] != w[1].site.coords[1]
+            );
         }
     }
 }

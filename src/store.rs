@@ -96,7 +96,7 @@ impl From<IntegrationError> for StoreError {
 
 /// Minimal configuration for a Store.
 ///
-/// Power users who need control over dimension, grid resolution, or other
+/// Power users who need direct control over embedding dimension or other
 /// internals should use [`HTTStorage`] directly.
 pub struct StoreConfig {
     capacity: usize,
@@ -134,9 +134,6 @@ impl StoreConfig {
             dimension: 4,
             max_memory_nodes: self.capacity,
             cache_size: std::cmp::max(self.capacity / 10, 10),
-            storage_path: None,
-            flush_interval: 60,
-            optimize_on_shutdown: true,
             tau: self.tau,
         }
     }
@@ -272,11 +269,10 @@ impl Store {
 
     /// List immediate children of a path.
     ///
-    /// Returns only direct children, not the full subtree.
+    /// Returns only direct children (both embedded and data-only), not the full
+    /// subtree.
     pub fn children(&self, path: &str) -> Result<Vec<String>, StoreError> {
-        let htt = self.inner.shared_htt();
-        let nodes = htt.list_children(path)?;
-        Ok(nodes.into_iter().map(|n| n.metadata().key.clone()).collect())
+        Ok(self.inner.children(path)?)
     }
 
     /// List all keys under a prefix (full subtree).
@@ -488,7 +484,7 @@ impl Store {
         k: usize,
         dim_range: Range<usize>,
     ) -> Result<Vec<(String, FixedPoint)>, StoreError> {
-        let anchor_dims = self.get_semantic(path).map(|c| c.len() / 16).unwrap_or(0);
+        let anchor_dims = self.get_semantic(path)?.len() / 16;
         Self::check_slice(&dim_range, anchor_dims, "anchor node")?;
         let results = self.inner.neighbors_semantic(path, k, &dim_range)?;
         Ok(results)
@@ -698,6 +694,11 @@ impl Store {
     /// rebuild when it has advanced, exactly like the internal index cache.
     pub fn semantic_epoch(&self) -> u64 {
         self.inner.semantic_epoch()
+    }
+
+    /// Unique per-store instance identity for external caches (`SemanticDisk`).
+    pub(crate) fn store_id(&self) -> u64 {
+        self.inner.shared_htt().tensor_network().store_id()
     }
 
     /// Compute the Euclidean distance between two raw semantic coordinate vectors

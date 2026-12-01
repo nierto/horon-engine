@@ -215,12 +215,6 @@ impl CachedNormPoint {
 /// clamp): `2r² ≤ 2r ≤ d` and `d ≤ 2r/(1−r²) ≤ (1+r²)/(1−r²)`.
 pub struct HyperbolicMetric;
 
-/// `near_boundary()²` — the proxy-space cap matching the exact kernel's
-/// ratio clamp (keeps `1 − r²` away from zero for the upper bound).
-fn near_boundary_sq() -> FixedPoint {
-    constants::near_boundary() * constants::near_boundary()
-}
-
 /// Squared Möbius ratio `r²` from pre-cached squared norms — the sqrt-free,
 /// atanh-free proxy score shared by [`HyperbolicMetric`] and the hash-table
 /// VP-tree. Monotone in hyperbolic distance; guards mirror the exact
@@ -233,13 +227,12 @@ pub(crate) fn hyperbolic_ratio_sq(
 ) -> FixedPoint {
     let zero = FixedPoint::from_int(0);
     let one = FixedPoint::from_int(1);
-    let two = FixedPoint::from_int(2);
-    let cap = near_boundary_sq();
+    let cap = constants::near_boundary_sq();
 
     // Origin special cases mirror hyperbolic_ratio: ratio(0, q) = |q|,
     // so the squared proxy is the squared norm (capped like the main
     // branch, so ties beyond the cap stay consistent).
-    let eps_sq = constants::small_epsilon() * constants::small_epsilon();
+    let eps_sq = constants::small_epsilon_sq();
     if a_norm_sq < eps_sq {
         return if b_norm_sq > cap { cap } else { b_norm_sq };
     }
@@ -247,7 +240,57 @@ pub(crate) fn hyperbolic_ratio_sq(
         return if a_norm_sq > cap { cap } else { a_norm_sq };
     }
 
-    let dot = a.coords().dot(b.coords());
+    // Cancellation-free squared Euclidean distance and Möbius denominator:
+    //   ‖a − b‖² = Σ (a_i − b_i)²
+    //   |1 − āb|² = (1 − ‖a‖²)(1 − ‖b‖²) + ‖a − b‖²
+    //
+    // At deep radii (depth 14–21, where 1 − ‖a‖² ~ 10⁻⁹ and ‖a − b‖² ~ 10⁻¹⁸),
+    // shifting intermediate products right by 64 bits drops most significant
+    // bits before the division. When the unshifted Q0.128 products fit in u128
+    // (true for every deep near-boundary pair), compute the ratio directly in
+    // unshifted u128 arithmetic before converting to Q64.64, preserving full
+    // precision all the way to `max_safe_radius`.
+    let ac = a.coords();
+    let bc = b.coords();
+    let gap_a = if one > a_norm_sq { one - a_norm_sq } else { zero };
+    let gap_b = if one > b_norm_sq { one - b_norm_sq } else { zero };
+
+    let u128_ratio = (|| -> Option<FixedPoint> {
+        let ga: u128 = gap_a.raw().try_into().ok()?;
+        let gb: u128 = gap_b.raw().try_into().ok()?;
+        let gap_prod = ga.checked_mul(gb)?;
+        let mut dist_sq_128: u128 = 0;
+        for i in 0..ac.len() {
+            let d = ac[i].raw().abs_diff(bc[i].raw());
+            let sq = d.checked_mul(d)?;
+            dist_sq_128 = dist_sq_128.checked_add(sq)?;
+        }
+        let den_sq_128 = gap_prod.checked_add(dist_sq_128)?;
+        if den_sq_128 == 0 {
+            return Some(cap);
+        }
+        // Only engage the exact unshifted Q0.128 path when `den_sq_128 < 2^96`
+        // (i.e. `den_sq < 2^-32`, depth >= ~10 where Q64.64 products begin
+        // losing significant bits). Two-step 32-bit long division computes
+        // `floor(dist_sq_128 * 2^64 / den_sq_128)` with 0 ULP truncation error.
+        if den_sq_128 >= (1u128 << 96) {
+            return None;
+        }
+        let shifted = dist_sq_128 << 32;
+        let q_hi = shifted / den_sq_128;
+        let rem = shifted % den_sq_128;
+        let q_lo = (rem << 32) / den_sq_128;
+        let raw = ((q_hi << 32) | q_lo) as i128;
+        let r_sq = FixedPoint::from_raw(raw);
+        Some(if r_sq > cap { cap } else { r_sq })
+    })();
+
+    if let Some(r_sq) = u128_ratio {
+        return r_sq;
+    }
+
+    let two = FixedPoint::from_int(2);
+    let dot = ac.dot(bc);
     let mut dist_sq = a_norm_sq + b_norm_sq - two * dot;
     if dist_sq < zero {
         dist_sq = zero; // coincident points + rounding
@@ -385,15 +428,21 @@ pub struct MetricVpTree<P> {
 }
 
 impl<P> MetricVpTree<P> {
-    /// Build a tree from entries. Consumes and sorts them by `unique_id`
-    /// first so the tree shape is deterministic regardless of input order.
-    pub fn build<M: Metric<P>>(mut entries: Vec<(String, P)>, metric: &M) -> Self {
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+    /// Build a tree from entries. Deterministically selects the lexicographically
+    /// smallest `unique_id` as each subtree's vantage point and partitions in
+    /// place at the median index (`O(n)` per level, `O(n log n)` total) so the
+    /// tree shape is independent of input order and strictly balanced
+    /// (`depth <= ceil(log2(n + 1))`) even when every entry shares identical
+    /// coordinates.
+    pub fn build<M: Metric<P>>(entries: Vec<(String, P)>, metric: &M) -> Self {
         let len = entries.len();
-        Self {
-            root: Self::build_node(entries, metric),
-            len,
-        }
+        let zero = FixedPoint::from_int(0);
+        let mut items: Vec<Option<(String, P, FixedPoint)>> = entries
+            .into_iter()
+            .map(|(uid, pt)| Some((uid, pt, zero)))
+            .collect();
+        let root = Self::build_slice(&mut items, metric);
+        Self { root, len }
     }
 
     /// Number of entries in the tree.
@@ -406,6 +455,18 @@ impl<P> MetricVpTree<P> {
         self.len == 0
     }
 
+    /// Maximum depth of the tree (0 for empty, 1 for a single node).
+    #[cfg(test)]
+    fn depth(&self) -> usize {
+        fn node_depth<P>(n: &Option<Box<TreeNode<P>>>) -> usize {
+            match n {
+                None => 0,
+                Some(b) => 1 + node_depth(&b.left).max(node_depth(&b.right)),
+            }
+        }
+        node_depth(&self.root)
+    }
+
     /// Proxy score when the metric offers one, exact distance otherwise.
     fn score<M: Metric<P>>(metric: &M, a: &P, b: &P) -> FixedPoint {
         if metric.has_proxy() {
@@ -415,15 +476,15 @@ impl<P> MetricVpTree<P> {
         }
     }
 
-    fn build_node<M: Metric<P>>(
-        mut entries: Vec<(String, P)>,
+    fn build_slice<M: Metric<P>>(
+        slice: &mut [Option<(String, P, FixedPoint)>],
         metric: &M,
     ) -> Option<Box<TreeNode<P>>> {
-        if entries.is_empty() {
+        if slice.is_empty() {
             return None;
         }
-        if entries.len() == 1 {
-            let (unique_id, point) = entries.remove(0);
+        if slice.len() == 1 {
+            let (unique_id, point, _) = slice[0].take().unwrap();
             return Some(Box::new(TreeNode {
                 unique_id,
                 point,
@@ -433,34 +494,40 @@ impl<P> MetricVpTree<P> {
             }));
         }
 
-        // Vantage point: first entry (deterministic after the uid sort).
-        let (vp_id, vp_point) = entries.swap_remove(0);
+        // Deterministic vantage point: lexicographically smallest unique_id in
+        // this slice (independent of input order or partition permutation).
+        let vp_idx = slice
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.as_ref().unwrap().0.cmp(&b.1.as_ref().unwrap().0))
+            .unwrap()
+            .0;
+        slice.swap(0, vp_idx);
+        let (vp_id, vp_point, _) = slice[0].take().unwrap();
 
-        // Score from the vantage point to every remaining entry — with a
-        // proxy, ONE exact-kernel call per tree node (the median, below)
-        // instead of one per entry.
-        let mut with_scores: Vec<((String, P), FixedPoint)> = entries
-            .into_iter()
-            .map(|e| {
-                let s = Self::score(metric, &vp_point, &e.1);
-                (e, s)
-            })
-            .collect();
+        let rest = &mut slice[1..];
+        for slot in rest.iter_mut() {
+            let item = slot.as_mut().unwrap();
+            item.2 = Self::score(metric, &vp_point, &item.1);
+        }
 
-        // Median by (score, uid) — monotone in (distance, uid), so equal
-        // scores partition deterministically too. The median is stored in
-        // SCORE space: pruning decisions are metric-owned and score-space
-        // native, so the build never touches the exact kernel at all.
-        with_scores.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| (a.0).0.cmp(&(b.0).0)));
-        let median = with_scores[with_scores.len() / 2].1;
+        // Partition in place in O(n) at the median index by total order
+        // `(score, unique_id)`. Splitting at `mid` (rather than filtering
+        // `score < median`) guarantees strict O(log n) balance even when all
+        // points are identical, while preserving the pruning invariants:
+        // every left item has `score <= median` and every right item has
+        // `score >= median`.
+        let mid = rest.len() / 2;
+        rest.select_nth_unstable_by(mid, |a, b| {
+            let a = a.as_ref().unwrap();
+            let b = b.as_ref().unwrap();
+            a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0))
+        });
+        let median = rest[mid].as_ref().unwrap().2;
 
-        // Strictly less than the median score -> left, rest -> right.
-        // Monotonicity gives left ⟹ d ≤ d(median), right ⟹ d ≥ d(median).
-        let (left_vec, right_vec): (Vec<_>, Vec<_>) =
-            with_scores.into_iter().partition(|(_, s)| *s < median);
-
-        let left = Self::build_node(left_vec.into_iter().map(|(e, _)| e).collect(), metric);
-        let right = Self::build_node(right_vec.into_iter().map(|(e, _)| e).collect(), metric);
+        let (left_slice, right_slice) = rest.split_at_mut(mid);
+        let left = Self::build_slice(left_slice, metric);
+        let right = Self::build_slice(right_slice, metric);
 
         Some(Box::new(TreeNode {
             unique_id: vp_id,
@@ -769,5 +836,25 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].0, "only");
         assert!(tree.knn(&point(&[0]), 0, &EuclideanMetric).is_empty());
+    }
+
+    /// Regression: identical coordinates previously degenerated the VP-tree
+    /// into a depth-N linked list (O(N^2) build + stack overflow at scale).
+    #[test]
+    fn identical_points_stay_logarithmically_balanced() {
+        let p = point(&[0, 0, 0, 0]);
+        let entries: Vec<(String, Vec<FixedPoint>)> = (0..5_000)
+            .map(|i| (format!("n{:05}", i), p.clone()))
+            .collect();
+        let tree = MetricVpTree::build(entries, &EuclideanMetric);
+        assert_eq!(tree.len(), 5_000);
+        assert!(
+            tree.depth() <= 16,
+            "tree degenerated on identical points: depth = {}",
+            tree.depth()
+        );
+        let got = tree.knn(&p, 5, &EuclideanMetric);
+        let ids: Vec<&str> = got.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["n00000", "n00001", "n00002", "n00003", "n00004"]);
     }
 }

@@ -28,8 +28,8 @@
 //!   `tau = 1.0` satisfies it only up to `d_max ~= 4.5` (see `StoreConfig::tau`) — but
 //!   since 0.6.0 no query path depends on it. A violated bound costs spacing quality,
 //!   not correctness. See [GEOMETRY_TRACK.md](https://github.com/nierto/horon-engine/blob/main/docs/GEOMETRY_TRACK.md).
-//! - **Deterministic Results**: Q64.64 fixed-point arithmetic for bit-identical results across platforms
-//! - **Extensible**: Modular architecture with pluggable components and extension system
+//! - **Deterministic Results**: Q64.64 fixed-point arithmetic throughout — no floats in
+//!   the compute path — for bit-identical results across platforms (including WebAssembly)
 //!
 //! ## Basic Usage
 //!
@@ -51,47 +51,31 @@
 #![warn(missing_docs)]
 
 // Core modules
-pub mod error;
-pub mod registry;
-pub mod metrics;
 pub mod config;
 pub mod hash_table;
 pub mod hyperbolic_geometry;
 pub mod metric_tree;
 pub mod cell_index;
-// A `spatial_index` module (a MetricVpTree wrapper) was held in reserve while
-// the cell index was being proven. It is nothing's dependency and never
-// shipped, so it is not published; it sits in the untracked `archive/` after a
-// full per-item inspection (248 lines, 5 tests, zero references).
 pub mod semantic_disk;
 pub mod semantic_index;
 pub mod tensor_network;
 pub mod tree_tensor;
 pub mod storage;
-pub mod extension;
-pub mod utils;
 pub mod constants;
 pub mod concurrency;
 pub mod klein;
 pub mod store;
-pub mod init;
 
 // Re-export key types
-pub use error::{HTTError, HTTResult};
-pub use registry::{ComponentRegistry, HTTComponentRegistry, RegistryError};
-pub use metrics::{MetricsProvider, SimpleMetrics};
 pub use config::HTTStorageConfig;
-pub use tree_tensor::HTTConfig;
+pub use tree_tensor::{HTTConfig, HyperbolicTreeTensor, IntegrationError, IntegrationResult};
 pub use hash_table::GeometricSignature;
 pub use hyperbolic_geometry::{PoincareDisk, HyperbolicPoint, distance_to_ratio};
 pub use tensor_network::{HyperbolicTensorNetwork, CompressedNode, NodeMetadata};
-pub use tree_tensor::HyperbolicTreeTensor;
 pub use storage::{HTTStorage, NodeInfo};
-pub use extension::{HTTExtension, HTTStorageProvider, ExtensionRegistry};
 pub use klein::{KleinPoint, poincare_to_klein, klein_to_poincare, power_distance};
 pub use store::{Store, StoreConfig, StoreError, QueryAdapter, QueryResult, SemanticOutlier};
 pub use semantic_disk::SemanticDisk;
-
 
 /// Version information
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

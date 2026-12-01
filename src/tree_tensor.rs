@@ -248,9 +248,10 @@ impl HyperbolicTreeTensor {
 
     /// Insert a node without geometric embedding (data + semantic only).
     ///
-    /// Much faster than `insert()` — skips Sarkar embedding, VP-tree, power
-    /// diagram, and point location grid. Use for bulk loading when spatial
-    /// queries are not needed (semantic queries still work).
+    /// Much faster than `insert()` — skips Sarkar embedding and spatial
+    /// indexing. Use for bulk loading when spatial queries are not needed
+    /// (semantic queries and tree hierarchy operations like `children()` /
+    /// `remove()` still work normally).
     pub fn insert_data_only(&self, path: &str, value: Vec<u8>, content_type: Option<String>) -> IntegrationResult<()> {
         // Fast path: lock-free duplicate check.
         if self.path_map.contains_key(path) {
@@ -259,23 +260,11 @@ impl HyperbolicTreeTensor {
             ));
         }
 
-        // Enforce the tree invariant: a non-root node's parent must exist.
-        // (HTTStorage creates ancestors first; a direct caller inserting an
-        // orphan would otherwise leave a dangling path.)
         let parent_path = self.path_ops.parent_path(path);
-        if let Some(p) = &parent_path {
-            if p.as_str() != path && !self.path_map.contains_key(p.as_str()) {
-                return Err(IntegrationError::NotFound(format!(
-                    "cannot insert '{}': parent '{}' does not exist",
-                    path, p
-                )));
-            }
-        }
 
-        // Serialize sibling creation under the same parent (data-only nodes
-        // don't touch the geometric child list, but the stripe lock closes
-        // the TOCTOU between the duplicate check and the insert). Root inserts
-        // ("/") have no parent → no lock needed.
+        // Serialize sibling creation under the same parent (keyed by parent
+        // path, matching `insert`, `insert_positioned`, `embed_existing`, and
+        // `delete`).
         let _stripe_guard = parent_path.as_deref().map(|p| self.parent_locks.lock(p));
 
         // Re-check under the lock.
@@ -285,23 +274,56 @@ impl HyperbolicTreeTensor {
             ));
         }
 
+        // Enforce the tree invariant under the parent lock and capture the
+        // parent's current uid so the parent's child list tracks this node.
+        let parent_sig = self.resolve_parent(path, &parent_path)?;
+        let parent_uid = parent_sig.as_ref().map(|s| s.id());
+
         let metadata = NodeMetadata::new(path.to_string(), content_type);
+        let level = self.path_depth(path);
 
-        let unique_id = self.tensor_network.add_node_data_only(metadata, value, 0);
+        let unique_id = self.tensor_network.add_node_data_only_with_parent(
+            metadata,
+            value,
+            parent_uid,
+            level,
+        );
 
-        // Create a stub signature for path_map (no geometric meaning)
+        // Create a stub signature for path_map (no geometric meaning).
+        // Publish `path_map` before `id_to_path` so any reader resolving
+        // `uid -> path` is guaranteed to see `exists(path) == true`.
         let stub_sig = GeometricSignature::stub(&unique_id);
-        self.id_to_path.insert(unique_id, path.to_string());
         self.path_map.insert(path.to_string(), stub_sig);
+        self.id_to_path.insert(unique_id, path.to_string());
 
         Ok(())
     }
 
     /// Insert a node at the specified path.
     ///
-    /// Acquires a striped parent lock to serialize writes to the same parent
-    /// while allowing parallel writes to different parents.
+    /// Acquires a striped parent lock (keyed by parent path) to serialize
+    /// writes to the same parent while allowing parallel writes to different
+    /// parents. If the parent exists as a data-only node, it is embedded first
+    /// so the child is never placed relative to the origin.
     pub fn insert(&self, path: &str, value: Vec<u8>, content_type: Option<String>) -> IntegrationResult<()> {
+        self.insert_embedded_inner(path, value, content_type, None)
+    }
+
+    /// Insert a node with an explicit child_index for deterministic Sarkar reconstruction.
+    ///
+    /// Same as `insert()` but passes the child_index through to the tensor network
+    /// so the node gets the same geometric position regardless of insertion order.
+    pub fn insert_positioned(&self, path: &str, value: Vec<u8>, content_type: Option<String>, child_index: u32) -> IntegrationResult<()> {
+        self.insert_embedded_inner(path, value, content_type, Some(child_index))
+    }
+
+    fn insert_embedded_inner(
+        &self,
+        path: &str,
+        value: Vec<u8>,
+        content_type: Option<String>,
+        child_index: Option<u32>,
+    ) -> IntegrationResult<()> {
         // Fast path: lock-free DashMap read
         if self.path_map.contains_key(path) {
             return Err(IntegrationError::AlreadyExists(
@@ -310,20 +332,21 @@ impl HyperbolicTreeTensor {
         }
 
         let parent_path = self.path_ops.parent_path(path);
-        let level = self.path_depth(path);
-        let metadata = NodeMetadata::new(path.to_string(), content_type);
 
-        // Look up the parent signature (lock-free DashMap read). A non-root
-        // node whose parent is absent is rejected — silently treating it as a
-        // second root would place it at the origin, on top of the real root.
-        let parent_signature = self.resolve_parent(path, &parent_path)?;
+        // If the parent exists as a data-only stub, upgrade it before taking
+        // the parent stripe lock (so we never nest locks and never place a
+        // child against a positionless parent).
+        if let Some(p) = &parent_path {
+            if p.as_str() != path {
+                let is_stub = self.path_map.get(p.as_str()).is_some_and(|r| r.value().is_stub());
+                if is_stub {
+                    self.embed_existing(p)?;
+                }
+            }
+        }
 
-        // Acquire stripe lock on parent to serialize sibling creation.
-        // This ensures child_counts consistency and prevents duplicate path creation
-        // (TOCTOU between contains_key above and path_map.insert below).
-        // Different parents hit different stripes → parallel writes to independent subtrees.
-        let parent_uid = parent_signature.as_ref().map(|s| s.unique_id());
-        let _stripe_guard = parent_uid.as_deref().map(|uid| self.parent_locks.lock(uid));
+        // Acquire stripe lock on parent path to serialize sibling creation.
+        let _stripe_guard = parent_path.as_deref().map(|p| self.parent_locks.lock(p));
 
         // Re-check under the stripe lock (double-checked locking)
         if self.path_map.contains_key(path) {
@@ -332,61 +355,46 @@ impl HyperbolicTreeTensor {
             ));
         }
 
-        let signature = self
-            .tensor_network
-            .add_node(metadata, value, parent_signature.as_ref(), level)
-            .ok_or_else(|| {
-                IntegrationError::OperationFailed(
-                    "Failed to add node to tensor network".to_string(),
-                )
-            })?;
-
-        let unique_id = signature.unique_id();
-        self.id_to_path.insert(unique_id, path.to_string());
-        self.path_map.insert(path.to_string(), signature);
-
-        // _stripe_guard dropped here, releasing the parent stripe lock
-        Ok(())
-    }
-
-    /// Insert a node with an explicit child_index for deterministic Sarkar reconstruction.
-    ///
-    /// Same as `insert()` but passes the child_index through to the tensor network
-    /// so the node gets the same geometric position regardless of insertion order.
-    pub fn insert_positioned(&self, path: &str, value: Vec<u8>, content_type: Option<String>, child_index: u32) -> IntegrationResult<()> {
-        if self.path_map.contains_key(path) {
-            return Err(IntegrationError::AlreadyExists(
-                format!("Node at path {} already exists", path),
-            ));
+        let parent_signature = self.resolve_parent(path, &parent_path)?;
+        if let Some(ps) = &parent_signature {
+            if ps.is_stub() {
+                return Err(IntegrationError::OperationFailed(format!(
+                    "cannot insert '{}': parent lost its embedding concurrently",
+                    path
+                )));
+            }
         }
 
-        let parent_path = self.path_ops.parent_path(path);
         let level = self.path_depth(path);
         let metadata = NodeMetadata::new(path.to_string(), content_type);
 
-        let parent_signature = self.resolve_parent(path, &parent_path)?;
-
-        let parent_uid = parent_signature.as_ref().map(|s| s.unique_id());
-        let _stripe_guard = parent_uid.as_deref().map(|uid| self.parent_locks.lock(uid));
-
-        if self.path_map.contains_key(path) {
-            return Err(IntegrationError::AlreadyExists(
-                format!("Node at path {} already exists", path),
-            ));
+        let signature = match child_index {
+            Some(idx) => self.tensor_network.add_node_positioned(
+                metadata,
+                value,
+                parent_signature.as_ref(),
+                level,
+                idx,
+            ),
+            None => self.tensor_network.add_node(
+                metadata,
+                value,
+                parent_signature.as_ref(),
+                level,
+            ),
         }
+        .ok_or_else(|| {
+            IntegrationError::OperationFailed(
+                "Failed to add node to tensor network".to_string(),
+            )
+        })?;
 
-        let signature = self
-            .tensor_network
-            .add_node_positioned(metadata, value, parent_signature.as_ref(), level, child_index)
-            .ok_or_else(|| {
-                IntegrationError::OperationFailed(
-                    "Failed to add node to tensor network".to_string(),
-                )
-            })?;
-
+        // Publish `path_map` before `id_to_path` so a concurrent spatial query
+        // resolving `uid -> path` never observes a ghost key before `exists(path)`
+        // and `get(path)` can see it (`tensor_network.nodes` already holds it).
         let unique_id = signature.unique_id();
-        self.id_to_path.insert(unique_id, path.to_string());
         self.path_map.insert(path.to_string(), signature);
+        self.id_to_path.insert(unique_id, path.to_string());
 
         Ok(())
     }
@@ -397,28 +405,22 @@ impl HyperbolicTreeTensor {
     /// no Poincaré position — semantic queries see them, spatial queries do
     /// not. This computes their Sarkar placement on demand: missing ancestors
     /// are embedded first (placement needs an embedded parent; recursion is
-    /// bounded by the ~44/τ depth budget), then the node is re-registered
-    /// under its position-derived signature with its identity preserved —
-    /// key, value, user metadata, timestamps, and semantic coordinates all
-    /// carry over.
+    /// bounded by the depth budget), then the node is re-registered under its
+    /// position-derived signature with its full identity preserved — key,
+    /// value, user metadata, timestamps, children, and semantic coordinates
+    /// all carry over.
     ///
     /// Returns `Ok(true)` when this call performed the upgrade, `Ok(false)`
     /// when the node was already embedded (idempotent), `NotFound` for
     /// missing paths.
     ///
-    /// Concurrency: takes the same parent stripe lock as `insert`, so embeds
-    /// serialize with sibling inserts and deletes; racing embeds of the same
-    /// node resolve to one upgrade (double-checked under the lock). Readers
-    /// never observe the node missing: the embedded replacement (with
-    /// coordinates already copied) goes live in `path_map` before the
-    /// data-only entry is retired — a concurrent semantic query may
-    /// transiently see the key twice (same key, same coordinates) inside
-    /// that window.
-    ///
-    /// Geometric positions are derived state and are NOT persisted: the
-    /// position depends on the sibling order at embed time, so it is
-    /// deterministic for a fixed operation sequence but not stable across
-    /// sessions. Callers re-embed after reopening a lazily-loaded store.
+    /// Concurrency: takes both the node's own stripe and its parent's stripe
+    /// in canonical order (`lock_two`), serializing against sibling inserts,
+    /// deletes, and in-place mutations (`update_value`, `set_node_metadata`,
+    /// `set_semantic`) so no concurrent update can be lost during the swap.
+    /// Readers never observe the node missing: the embedded replacement (with
+    /// coordinates and children already attached) goes live in `path_map`
+    /// before the data-only entry is retired.
     pub fn embed_existing(&self, path: &str) -> IntegrationResult<bool> {
         // Lock-free fast path.
         let sig = match self.path_map.get(path) {
@@ -435,8 +437,8 @@ impl HyperbolicTreeTensor {
         }
 
         // Ancestors first. The recursive call acquires and releases its own
-        // parent stripe before this frame takes any lock — no nested guards,
-        // no ordering hazard.
+        // stripes before this frame takes any lock — no nested guards, no
+        // ordering hazard.
         let parent_path = self.path_ops.parent_path(path);
         if let Some(p) = &parent_path {
             if p.as_str() != path {
@@ -444,23 +446,19 @@ impl HyperbolicTreeTensor {
             }
         }
 
-        let parent_signature = self.resolve_parent(path, &parent_path)?;
-        if let Some(ps) = &parent_signature {
-            if ps.is_stub() {
-                // A concurrent delete+reinsert put a fresh data-only parent
-                // back between our recursion and this lookup. Surface it
-                // rather than embedding against a positionless parent.
-                return Err(IntegrationError::OperationFailed(format!(
-                    "cannot embed '{}': parent lost its embedding concurrently",
-                    path
-                )));
+        // Hold both this node's stripe (blocking concurrent value/meta/semantic
+        // updates and child inserts under it) and the parent's stripe (blocking
+        // concurrent sibling inserts/deletes) in ascending stripe index order.
+        let _guards = match parent_path.as_deref() {
+            Some(pp) if pp != path => {
+                let (g1, g2) = self.parent_locks.lock_two(path, pp);
+                (Some(g1), g2)
             }
-        }
-        let parent_uid = parent_signature.as_ref().map(|s| s.unique_id());
-        let _stripe_guard = parent_uid.as_deref().map(|uid| self.parent_locks.lock(uid));
+            _ => (Some(self.parent_locks.lock(path)), None),
+        };
 
-        // Re-check under the lock: a racing embed may have won, or a racing
-        // delete may have removed the node.
+        // Re-check under the locks: a racing embed may have won, or a racing
+        // delete may have removed the node or its parent.
         let old_sig = match self.path_map.get(path) {
             Some(r) => r.value().clone(),
             None => {
@@ -473,9 +471,20 @@ impl HyperbolicTreeTensor {
         if !old_sig.is_stub() {
             return Ok(false);
         }
+
+        let parent_signature = self.resolve_parent(path, &parent_path)?;
+        if let Some(ps) = &parent_signature {
+            if ps.is_stub() {
+                return Err(IntegrationError::OperationFailed(format!(
+                    "cannot embed '{}': parent lost its embedding concurrently",
+                    path
+                )));
+            }
+        }
+
         let old_uid = old_sig.unique_id();
 
-        // Preserve the node's identity.
+        // Preserve the node's complete identity, including children and semantic coords.
         let node = self
             .tensor_network
             .get_node_by_signature(&old_sig)
@@ -488,11 +497,20 @@ impl HyperbolicTreeTensor {
         let metadata = node.metadata().clone();
         let value = node.value().to_vec();
         let coords = node.semantic_coords().to_vec();
+        let children = node.children().to_vec();
 
         let level = self.path_depth(path);
         let signature = self
             .tensor_network
-            .add_node(metadata, value, parent_signature.as_ref(), level)
+            .add_node_upgraded(
+                metadata,
+                value,
+                parent_signature.as_ref(),
+                level,
+                children,
+                coords,
+                &old_uid,
+            )
             .ok_or_else(|| {
                 IntegrationError::OperationFailed(format!(
                     "failed to embed node '{}'",
@@ -501,15 +519,9 @@ impl HyperbolicTreeTensor {
             })?;
         let new_uid = signature.unique_id();
 
-        // Coordinates before the visibility swap: a concurrent semantic
-        // query never misses the node.
-        if !coords.is_empty() {
-            self.tensor_network.set_node_semantic(&new_uid, coords);
-        }
-
         // Swap visibility to the embedded node, then retire the stub entry.
-        self.id_to_path.insert(new_uid, path.to_string());
         self.path_map.insert(path.to_string(), signature);
+        self.id_to_path.insert(new_uid, path.to_string());
         self.id_to_path.remove(&old_uid);
         self.tensor_network.remove_detached_node(&old_uid);
 
@@ -533,25 +545,59 @@ impl HyperbolicTreeTensor {
             })
     }
 
-    /// Update the value of a node at the specified path.
-    pub fn update_value(&self, path: &str, value: Vec<u8>) -> IntegrationResult<()> {
-        // The path_map guard is held across the network read on purpose.
-        // `embed_existing` swaps a stub for an embedded node by inserting the
-        // new signature into `path_map` and THEN retiring the old node. A
-        // reader that resolves the uid and drops the guard first can be
-        // descheduled in that window and then look up a uid the network has
-        // already released — a spurious NotFound for a key that never went
-        // away. Holding the shard guard makes the swap's `path_map.insert`
-        // wait. This is what `get()` has always done; these four did not.
-        // No inversion: the writer releases every node lock inside `add_node`
-        // before it touches `path_map`, so the orders never interleave.
+    /// Get only the value bytes of a node (lock-free, no SHA3-256, no metadata/children clone).
+    pub fn get_value(&self, path: &str) -> IntegrationResult<Vec<u8>> {
         let guard = self
             .path_map
             .get(path)
             .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
-        let uid = guard.value().unique_id();
-        let ok = self.tensor_network.update_node_value(&uid, value);
-        drop(guard);
+        let uid = guard.value().id();
+        self.tensor_network
+            .get_node_value(uid)
+            .ok_or_else(|| IntegrationError::NotFound(format!("Node with uid {} not found in network", uid)))
+    }
+
+    /// Get only caller metadata and content_type (lock-free, no payload clone).
+    pub(crate) fn get_metadata_map(
+        &self,
+        path: &str,
+    ) -> IntegrationResult<(HashMap<String, String>, Option<String>)> {
+        let guard = self
+            .path_map
+            .get(path)
+            .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
+        let uid = guard.value().id();
+        self.tensor_network
+            .get_node_metadata_map(uid)
+            .ok_or_else(|| IntegrationError::NotFound(format!("Node with uid {} not found in network", uid)))
+    }
+
+    /// Get node-info parts without cloning value payloads or metadata maps.
+    pub(crate) fn get_node_info_parts(
+        &self,
+        path: &str,
+    ) -> IntegrationResult<(String, usize, Option<String>, u64, u64)> {
+        let guard = self
+            .path_map
+            .get(path)
+            .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
+        let uid = guard.value().id();
+        self.tensor_network
+            .get_node_info_parts(uid)
+            .ok_or_else(|| IntegrationError::NotFound(format!("Node with uid {} not found in network", uid)))
+    }
+
+    /// Update the value of a node at the specified path.
+    pub fn update_value(&self, path: &str, value: Vec<u8>) -> IntegrationResult<()> {
+        // Take this node's stripe lock so mutations serialize with a concurrent
+        // `embed_existing` or `delete` on the same path (no lost updates).
+        let _stripe = self.parent_locks.lock(path);
+        let guard = self
+            .path_map
+            .get(path)
+            .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
+        let uid = guard.value().id();
+        let ok = self.tensor_network.update_node_value(uid, value);
 
         if ok {
             Ok(())
@@ -562,23 +608,13 @@ impl HyperbolicTreeTensor {
 
     /// Set a metadata key-value pair on a node.
     pub fn set_node_metadata(&self, path: &str, key: &str, value: &str) -> IntegrationResult<()> {
-        // The path_map guard is held across the network read on purpose.
-        // `embed_existing` swaps a stub for an embedded node by inserting the
-        // new signature into `path_map` and THEN retiring the old node. A
-        // reader that resolves the uid and drops the guard first can be
-        // descheduled in that window and then look up a uid the network has
-        // already released — a spurious NotFound for a key that never went
-        // away. Holding the shard guard makes the swap's `path_map.insert`
-        // wait. This is what `get()` has always done; these four did not.
-        // No inversion: the writer releases every node lock inside `add_node`
-        // before it touches `path_map`, so the orders never interleave.
+        let _stripe = self.parent_locks.lock(path);
         let guard = self
             .path_map
             .get(path)
             .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
-        let uid = guard.value().unique_id();
-        let ok = self.tensor_network.set_node_metadata_entry(&uid, key, value);
-        drop(guard);
+        let uid = guard.value().id();
+        let ok = self.tensor_network.set_node_metadata_entry(uid, key, value);
 
         if ok {
             Ok(())
@@ -589,23 +625,13 @@ impl HyperbolicTreeTensor {
 
     /// Set semantic coordinates on a node (raw Q64.64 bytes, 16 bytes per dimension).
     pub fn set_semantic(&self, path: &str, coords: Vec<u8>) -> IntegrationResult<()> {
-        // The path_map guard is held across the network read on purpose.
-        // `embed_existing` swaps a stub for an embedded node by inserting the
-        // new signature into `path_map` and THEN retiring the old node. A
-        // reader that resolves the uid and drops the guard first can be
-        // descheduled in that window and then look up a uid the network has
-        // already released — a spurious NotFound for a key that never went
-        // away. Holding the shard guard makes the swap's `path_map.insert`
-        // wait. This is what `get()` has always done; these four did not.
-        // No inversion: the writer releases every node lock inside `add_node`
-        // before it touches `path_map`, so the orders never interleave.
+        let _stripe = self.parent_locks.lock(path);
         let guard = self
             .path_map
             .get(path)
             .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
-        let uid = guard.value().unique_id();
-        let ok = self.tensor_network.set_node_semantic(&uid, coords);
-        drop(guard);
+        let uid = guard.value().id();
+        let ok = self.tensor_network.set_node_semantic(uid, coords);
 
         if ok {
             Ok(())
@@ -616,23 +642,14 @@ impl HyperbolicTreeTensor {
 
     /// Get semantic coordinates for a node (raw Q64.64 bytes).
     pub fn get_semantic(&self, path: &str) -> IntegrationResult<Vec<u8>> {
-        // The path_map guard is held across the network read on purpose.
-        // `embed_existing` swaps a stub for an embedded node by inserting the
-        // new signature into `path_map` and THEN retiring the old node. A
-        // reader that resolves the uid and drops the guard first can be
-        // descheduled in that window and then look up a uid the network has
-        // already released — a spurious NotFound for a key that never went
-        // away. Holding the shard guard makes the swap's `path_map.insert`
-        // wait. This is what `get()` has always done; these four did not.
-        // No inversion: the writer releases every node lock inside `add_node`
-        // before it touches `path_map`, so the orders never interleave.
+        // Hold the path_map guard across the network read so a concurrent
+        // `embed_existing` swap waits before retiring the old uid.
         let guard = self
             .path_map
             .get(path)
             .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
-        let uid = guard.value().unique_id();
-        let found = self.tensor_network.get_node_semantic(&uid);
-        drop(guard);
+        let uid = guard.value().id();
+        let found = self.tensor_network.get_node_semantic(uid);
 
         found
             .ok_or_else(|| IntegrationError::NotFound(format!("Node with uid {} not found in network", uid)))
@@ -640,64 +657,51 @@ impl HyperbolicTreeTensor {
 
     /// Delete a node at the specified path.
     ///
-    /// A node with live children cannot be deleted (that would orphan them).
-    /// The check and the removal run under two stripe locks — the node's own
-    /// (which blocks a concurrent insert of a child *under* it, closing the
-    /// has-no-children TOCTOU) and its parent's (which serializes the parent's
-    /// child-list mutation against sibling inserts/deletes). The two stripes
-    /// are taken in canonical order, so this never deadlocks against a
-    /// concurrent delete.
+    /// A node with live children (embedded OR data-only) cannot be deleted
+    /// (that would orphan them). The check and removal run under two path-keyed
+    /// stripe locks — the node's own and its parent's — acquired in canonical
+    /// ascending order, so this never deadlocks against concurrent deletes,
+    /// embeds, or inserts.
     pub fn delete(&self, path: &str) -> IntegrationResult<()> {
-        // Resolve the node and its parent before locking.
-        let node_uid = match self.path_map.get(path) {
-            Some(r) => r.value().unique_id(),
-            None => {
-                return Err(IntegrationError::NotFound(format!(
-                    "Node at path {} not found",
-                    path
-                )))
-            }
-        };
-        let parent_uid = self
-            .path_ops
-            .parent_path(path)
-            .and_then(|pp| self.path_map.get(&pp).map(|s| s.unique_id()));
+        let parent_path = self.path_ops.parent_path(path);
 
-        // Hold the node's stripe (and the parent's, if any) for the whole
-        // check-then-remove. `_guards` keeps both alive to the end of scope.
-        let _guards = match &parent_uid {
-            Some(puid) => {
-                let (g1, g2) = self.parent_locks.lock_two(&node_uid, puid);
+        // Hold both this node's stripe and its parent's stripe in ascending
+        // index order before reading UIDs or checking children.
+        let _guards = match parent_path.as_deref() {
+            Some(pp) if pp != path => {
+                let (g1, g2) = self.parent_locks.lock_two(path, pp);
                 (Some(g1), g2)
             }
-            None => (Some(self.parent_locks.lock(&node_uid)), None),
+            _ => (Some(self.parent_locks.lock(path)), None),
         };
 
-        // Re-check under the lock: the node may have been removed, or gained a
-        // child, since the pre-lock read.
         if !self.path_map.contains_key(path) {
             return Err(IntegrationError::NotFound(format!(
                 "Node at path {} not found",
                 path
             )));
         }
-        let children = self.list_children(path)?;
-        if !children.is_empty() {
+
+        let child_keys = self.list_child_keys(path)?;
+        if !child_keys.is_empty() {
             return Err(IntegrationError::ValidationFailed(format!(
                 "Cannot delete node at {} because it has {} children",
                 path,
-                children.len()
+                child_keys.len()
             )));
         }
 
-        // Remove from path map, reverse map, and spatial index. The parent's
-        // unique id is passed so the parent's child list drops this node even
-        // when the node has no power cell (data-only nodes).
+        let parent_uid = parent_path
+            .as_deref()
+            .filter(|&pp| pp != path)
+            .and_then(|pp| self.path_map.get(pp).map(|s| s.value().unique_id()));
+
+        // Remove from path map, reverse map, and spatial index.
         if let Some((_, sig)) = self.path_map.remove(path) {
-            let unique_id = sig.unique_id();
-            self.id_to_path.remove(&unique_id);
+            let unique_id = sig.id();
+            self.id_to_path.remove(unique_id);
             self.tensor_network
-                .unregister_node_with_parent(&unique_id, parent_uid.as_deref());
+                .unregister_node_with_parent(unique_id, parent_uid.as_deref());
         }
 
         Ok(())
@@ -711,6 +715,7 @@ impl HyperbolicTreeTensor {
             .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
 
         let children = self.tensor_network.children_of(signature.value());
+        drop(signature);
 
         // Filter out deleted nodes (removed from path_map but still in tensor network)
         let result = children
@@ -719,6 +724,22 @@ impl HyperbolicTreeTensor {
             .collect();
 
         Ok(result)
+    }
+
+    /// List the keys of direct children of a node without cloning child payloads.
+    pub fn list_child_keys(&self, path: &str) -> IntegrationResult<Vec<String>> {
+        let signature = self
+            .path_map
+            .get(path)
+            .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
+
+        let keys = self.tensor_network.child_keys_of(signature.value());
+        drop(signature);
+
+        Ok(keys
+            .into_iter()
+            .filter(|k| self.path_map.contains_key(k.as_str()))
+            .collect())
     }
 
     /// List all node paths under a specified path.
@@ -800,9 +821,8 @@ impl HyperbolicTreeTensor {
         // path_map ↔ id_to_path bidirectional consistency
         for entry in self.path_map.iter() {
             let path = entry.key();
-            let sig = entry.value();
-            let uid = sig.unique_id();
-            match self.id_to_path.get(&uid) {
+            let uid = entry.value().id();
+            match self.id_to_path.get(uid) {
                 Some(reverse_path) if reverse_path.value() == path => {},
                 _ => return false,
             }
@@ -811,7 +831,7 @@ impl HyperbolicTreeTensor {
             let uid = entry.key();
             let path = entry.value();
             match self.path_map.get(path.as_str()) {
-                Some(sig) if sig.value().unique_id() == *uid => {},
+                Some(sig) if sig.value().id() == uid.as_str() => {},
                 _ => return false,
             }
         }
@@ -843,9 +863,9 @@ impl HyperbolicTreeTensor {
             .path_map
             .get(path)
             .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
-        let unique_id = sig.value().unique_id();
+        let point = self.tensor_network.get_point(sig.value().id());
         drop(sig);
-        self.tensor_network.get_point(&unique_id).ok_or_else(|| {
+        point.ok_or_else(|| {
             IntegrationError::OperationFailed(format!(
                 "node {} has no geometric embedding (data-only)",
                 path
@@ -940,12 +960,10 @@ impl HyperbolicTreeTensor {
             .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
 
         let unique_id = sig.value().unique_id();
-        // Drop the DashMap guard before calling tensor_network
+        let point = self.tensor_network.get_point(&unique_id);
         drop(sig);
 
-        let point = self
-            .tensor_network
-            .get_point(&unique_id)
+        let point = point
             .ok_or_else(|| IntegrationError::OperationFailed("Point not found in spatial index".to_string()))?;
 
         let results = self
@@ -1014,7 +1032,7 @@ impl HyperbolicTreeTensor {
         let self_key = self
             .path_map
             .get(path)
-            .and_then(|r| self.id_to_path.get(&r.value().unique_id()).map(|p| p.value().clone()));
+            .and_then(|r| self.id_to_path.get(r.value().id()).map(|p| p.value().clone()));
 
         let mut paths = Vec::with_capacity(k);
         for (key, dist) in results {
@@ -1038,11 +1056,10 @@ impl HyperbolicTreeTensor {
             .ok_or_else(|| IntegrationError::NotFound(format!("Node at path {} not found", path)))?;
 
         let unique_id = sig.value().unique_id();
+        let point = self.tensor_network.get_point(&unique_id);
         drop(sig);
 
-        let point = self
-            .tensor_network
-            .get_point(&unique_id)
+        let point = point
             .ok_or_else(|| IntegrationError::OperationFailed("Point not found in spatial index".to_string()))?;
 
         let results = self

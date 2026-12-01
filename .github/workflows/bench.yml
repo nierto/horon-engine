@@ -1,27 +1,34 @@
-# horon-engine benchmarks — criterion suites (spatial_queries + semantic).
+# horon-engine benchmark regression gate (G6).
 #
-# MANUAL TRIGGER ONLY, deliberately: benchmark numbers from shared CI
-# runners are only meaningful as *relative regression signals* between runs
-# on the same runner class — published numbers come from a dedicated
-# machine (see BENCHMARKS.md).
+# Runs Criterion benchmarks for the PR's base commit and head commit on the
+# SAME runner so hardware variance cancels out, then fails if any benchmark
+# regresses beyond the configured threshold (default +15% with 95% CI check).
 #
-# To run manually: Actions → Bench → Run workflow (optionally set a filter).
-name: Bench
+name: Benchmark Regression Check
 
 on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "benches/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/check_bench_regression.py"
   workflow_dispatch:
     inputs:
-      filter:
-        description: "criterion filter (e.g. nearest_semantic) — empty runs everything"
+      threshold:
+        description: "Max allowed regression fraction (e.g. 0.15 for +15%)"
         required: false
-        default: ""
+        default: "0.15"
 
 jobs:
-  bench:
+  bench-regression:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout horon-engine
+      - name: Checkout repository (full history for base comparison)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -29,21 +36,33 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Record runner specs (context for the numbers)
+      - name: Benchmark base revision
         run: |
-          lscpu | grep -E "Model name|^CPU\(s\)|MHz" || true
-          uname -r
-          rustc --version
+          BASE_SHA="${{ github.event.pull_request.base.sha || 'HEAD~1' }}"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          echo "HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
+          git checkout --detach "$BASE_SHA"
+          cargo bench --bench spatial_queries --bench semantic -- \
+            --save-baseline base \
+            --sample-size 20 \
+            --warm-up-time 1 \
+            --measurement-time 2
 
-      - name: Bench spatial_queries
-        run: cargo bench --bench spatial_queries -- ${{ inputs.filter }}
+      - name: Benchmark head revision
+        run: |
+          git checkout --detach "$HEAD_SHA"
+          cargo bench --bench spatial_queries --bench semantic -- \
+            --baseline base \
+            --sample-size 20 \
+            --warm-up-time 1 \
+            --measurement-time 2
 
-      - name: Bench semantic (the O(n×d) scan wall)
-        run: cargo bench --bench semantic -- ${{ inputs.filter }}
-
-      - name: Upload criterion reports
-        uses: actions/upload-artifact@v4
-        with:
-          name: criterion-${{ github.run_id }}
-          path: target/criterion
-          retention-days: 90
+      - name: Check for regressions
+        run: |
+          THRESHOLD="${{ github.event.inputs.threshold || '0.15' }}"
+          python3 scripts/check_bench_regression.py \
+            --base base \
+            --head new \
+            --threshold "$THRESHOLD" \
+            --use-ci-lower-bound \
+            --summary

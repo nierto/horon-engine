@@ -108,25 +108,20 @@ fn nearest_matches_brute_force_over_derived_positions() {
         keys.push(key);
     }
 
-    // Brute force: hyperbolic distance between derived positions.
+    // Brute force: exact Q64.64 hyperbolic distance between derived positions.
     let brute = |query_key: &str, k: usize| -> Vec<String> {
         let q = disk.position_of(&store, query_key).unwrap().unwrap();
-        let mut all: Vec<(f64, String)> = keys
+        let a = horon_engine::HyperbolicPoint::from_slice(&q);
+        let mut all: Vec<(FixedPoint, String)> = keys
             .iter()
             .filter(|key| key.as_str() != query_key)
             .map(|key| {
                 let p = disk.position_of(&store, key).unwrap().unwrap();
-                // Poincaré distance via the library's own primitive.
-                let a = horon_engine::HyperbolicPoint::from_f32_slice(
-                    &q.iter().map(|v| *v as f32).collect::<Vec<_>>(),
-                );
-                let b = horon_engine::HyperbolicPoint::from_f32_slice(
-                    &p.iter().map(|v| *v as f32).collect::<Vec<_>>(),
-                );
-                (a.hyperbolic_distance(&b).to_f64(), key.clone())
+                let b = horon_engine::HyperbolicPoint::from_slice(&p);
+                (a.hyperbolic_distance(&b), key.clone())
             })
             .collect();
-        all.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap().then_with(|| x.1.cmp(&y.1)));
+        all.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
         all.truncate(k);
         all.into_iter().map(|(_, key)| key).collect()
     };
@@ -139,15 +134,7 @@ fn nearest_matches_brute_force_over_derived_positions() {
             .map(|(key, _)| key)
             .collect();
         let want = brute(query_key, 8);
-        // f32 round-trip in the reference introduces tiny rank jitter only
-        // at genuinely-equal distances; compare sets AND leading order.
-        assert_eq!(got.len(), want.len(), "query {}", query_key);
-        assert_eq!(got[0], want[0], "nearest disagrees for {}", query_key);
-        let mut gs = got.clone();
-        let mut ws = want.clone();
-        gs.sort();
-        ws.sort();
-        assert_eq!(gs, ws, "k-NN set disagrees for {}", query_key);
+        assert_eq!(got, want, "exact Q64.64 k-NN disagreed for {}", query_key);
     }
 }
 
@@ -181,11 +168,14 @@ fn trajectory_classifies_into_a_symbolic_sequence() {
     // blend of two distant concepts travels through the middle of the disk
     // and honestly classifies to whichever anchor cell occupies that
     // region (documented behavior, not asserted here).
+    let fp_vec = |vals: &[f64]| -> Vec<FixedPoint> {
+        vals.iter().map(|&v| FixedPoint::from_f64(v)).collect()
+    };
     let samples = vec![
-        (1u64, vec![0.9, 0.05, 0.05, 0.0, 0.0]),
-        (2u64, vec![0.85, 0.05, 0.1, 0.0, 0.0]),
-        (3u64, vec![0.05, 0.05, 0.9, 0.0, 0.0]),
-        (4u64, vec![0.0, 0.0, 0.0, 0.0, 0.0]), // no position this epoch
+        (1u64, fp_vec(&[0.9, 0.05, 0.05, 0.0, 0.0])),
+        (2u64, fp_vec(&[0.85, 0.05, 0.1, 0.0, 0.0])),
+        (3u64, fp_vec(&[0.05, 0.05, 0.9, 0.0, 0.0])),
+        (4u64, fp_vec(&[0.0, 0.0, 0.0, 0.0, 0.0])), // no position this epoch
     ];
     let symbolic = disk.classify_trajectory(16, &samples);
     assert_eq!(
@@ -211,15 +201,48 @@ fn explicit_weight_queries_work() {
     // index up instead of assuming spec order.
     let concepts = disk.concepts();
     let trauma_idx = concepts.iter().position(|c| *c == "/trauma").unwrap();
-    let mut w = vec![0.0; concepts.len()];
-    w[trauma_idx] = 1.0;
+    let mut w = vec![FixedPoint::from_int(0); concepts.len()];
+    w[trauma_idx] = FixedPoint::from_int(1);
     let hits = disk.nearest_to_weights(&store, &w, 1).unwrap();
     assert_eq!(hits[0].0, "/c/pure_trauma");
 
-    assert!(disk.nearest_to_weights(&store, &[1.0], 1).is_err(), "wrong arity");
     assert!(
-        disk.nearest_to_weights(&store, &[0.0; 5], 1).is_err(),
+        disk.nearest_to_weights(&store, &[FixedPoint::from_int(1)], 1).is_err(),
+        "wrong arity"
+    );
+    assert!(
+        disk.nearest_to_weights(&store, &[FixedPoint::from_int(0); 5], 1).is_err(),
         "all-zero weights have no position"
+    );
+}
+
+/// Regression: sharing one `SemanticDisk` across two `Store` instances with
+/// the exact same `semantic_epoch()` must never serve Store A's cached tree
+/// when querying Store B.
+#[test]
+fn shared_disk_does_not_alias_caches_across_stores() {
+    let disk = SemanticDisk::build(&spec()).unwrap();
+
+    let store_a = Store::new();
+    store_a.put_data_only("/a", b"parent").unwrap();
+    add(&store_a, "/a/one", &[0.9, 0.1, 0.0, 0.0, 0.0]);
+    add(&store_a, "/a/two", &[0.85, 0.15, 0.0, 0.0, 0.0]);
+
+    let store_b = Store::new();
+    store_b.put_data_only("/b", b"parent").unwrap();
+    add(&store_b, "/b/one", &[0.9, 0.1, 0.0, 0.0, 0.0]);
+    add(&store_b, "/b/two", &[0.85, 0.15, 0.0, 0.0, 0.0]);
+
+    // Both stores ran the exact same number of mutations, so their epochs match.
+    assert_eq!(store_a.semantic_epoch(), store_b.semantic_epoch());
+
+    let hits_a = disk.nearest(&store_a, "/a/one", 1).unwrap();
+    assert_eq!(hits_a[0].0, "/a/two");
+
+    let hits_b = disk.nearest(&store_b, "/b/one", 1).unwrap();
+    assert_eq!(
+        hits_b[0].0, "/b/two",
+        "SemanticDisk served Store A's cached results for Store B"
     );
 }
 

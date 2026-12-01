@@ -149,12 +149,12 @@ let disk = SemanticDisk::build(&store_dimension_agnostic_spec)?;
 //   [("/trauma", 16), ("/cgt", 17), … ] — nested paths allowed and
 //   embedded with their real tree shape.
 
-disk.position_of(&store, key)?           // derived Poincaré coords
-disk.concept_of(&store, key)?            // O(1): which concept, right now
-disk.nearest(&store, key, k)?            // k nearest in meaning-space
-disk.nearest_to_weights(&store, &w, k)?  // query by explicit weights
+disk.position_of(&store, key)?           // derived Q64.64 Poincaré coords
+disk.concept_of(&store, key)?            // O(1): which concept, right now (direct Klein Voronoi)
+disk.nearest(&store, key, k)?            // k nearest in meaning-space, Q64.64 distances
+disk.nearest_to_weights(&store, &w, k)?  // query by explicit Q64.64 weights
 disk.classify_trajectory(start_dim, &samples)
-//   samples: the (epoch, coords) pairs HttHistory::trajectory returns →
+//   samples: &[(epoch, Vec<Q64_64>)] →
 //   Vec<(epoch, concept_path)> — the symbolic trajectory.
 ```
 

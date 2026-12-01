@@ -138,50 +138,15 @@ impl HyperbolicPoint {
         assert_eq!(self.dimension(), other.dimension(),
                   "Points must have the same dimension for ratio calculation");
 
-        let zero = FixedPoint::from_int(0);
-        let one = FixedPoint::from_int(1);
-        let two = FixedPoint::from_int(2);
-
         let self_norm_sq = self.coords.length_squared();
         let other_norm_sq = other.coords.length_squared();
-
-        // Origin special cases: ratio(0, q) = |q|, ratio(p, 0) = |p| —
-        // one sqrt, same as the general path below.
-        let eps_sq = constants::small_epsilon() * constants::small_epsilon();
-        if self_norm_sq < eps_sq {
-            return clamp_ratio(other_norm_sq.sqrt());
-        }
-        if other_norm_sq < eps_sq {
-            return clamp_ratio(self_norm_sq.sqrt());
-        }
-
-        // Deliberately storage-tier with a shared dot product (fused-kernel adoption
-        // evaluated 2026-07-11 and rejected by measurement: the fused
-        // kernels cost +22% here — 35.4 → 43.1 µs — recomputing the dot
-        // and norms per kernel at compute tier, for ULPs the interior-
-        // bounded inputs (|x| < 1, sums < 4, wrap impossible) never need).
-        let dot_product = self.coords.dot(&other.coords);
-
-        // |p−q|² expanded through the dot product the denominator needs
-        // anyway; rounding can nudge a coincident pair slightly negative.
-        let mut dist_sq = self_norm_sq + other_norm_sq - two * dot_product;
-        if dist_sq < zero {
-            dist_sq = zero;
-        }
-
-        // Division safety only. For points at equal radius this term is
-        // `(1 − ‖p‖²)² + ‖p − q‖²`, which shrinks quadratically with depth —
-        // ordinary sibling geometry reaches 1e-9 around depth 11 and 1e-17
-        // around depth 21. The threshold must therefore sit at the
-        // representation floor, not at a "small number": anything higher
-        // returns the saturation value for legitimate points, making every
-        // node equidistant and nearest-neighbour ranking arbitrary.
-        let denominator_sq = one - two * dot_product + self_norm_sq * other_norm_sq;
-        if denominator_sq < constants::min_safe_denominator() {
-            return constants::near_boundary();
-        }
-
-        clamp_ratio((dist_sq / denominator_sq).sqrt())
+        let r_sq = crate::metric_tree::hyperbolic_ratio_sq(
+            self,
+            self_norm_sq,
+            other,
+            other_norm_sq,
+        );
+        clamp_ratio(r_sq.sqrt())
     }
 
     /// Apply the disk isometry that sends `a` to `b` (through the origin) to

@@ -12,10 +12,12 @@
 //! without renaming every node. The buckets are gone (see
 //! `docs/ARCHITECTURE.md`); spatial queries are answered by [`crate::cell_index`].
 //!
-//! The module keeps its name for one release so the public path
-//! `horon_engine::hash_table::GeometricSignature` does not move twice.
+//! The module keeps its name so the public path
+//! `horon_engine::hash_table::GeometricSignature` stays stable.
 
 use std::fmt::{self, Debug, Formatter};
+use std::hash::{Hash, Hasher};
+
 use super::hyperbolic_geometry::HyperbolicPoint;
 use crate::constants;
 
@@ -26,8 +28,10 @@ use crate::constants;
 /// A geometric signature for a node in hyperbolic space.
 ///
 /// This signature uniquely identifies a point or region in the
-/// hyperbolic space, enabling O(1) lookups.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// hyperbolic space, enabling O(1) lookups. The derived `unique_id` is
+/// computed once at construction and cached so hot-path lookups never re-run
+/// SHA3-256.
+#[derive(Clone)]
 pub struct GeometricSignature {
     /// Hash value for O(1) lookup
     hash: String,
@@ -35,15 +39,60 @@ pub struct GeometricSignature {
     level: u32,
     /// Position signature in hyperbolic space
     position_signature: Vec<i32>,
+    /// Precomputed result of `unique_id()` so reads do not re-hash via SHA3-256.
+    cached_id: String,
+}
+
+impl PartialEq for GeometricSignature {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+            && self.level == other.level
+            && self.position_signature == other.position_signature
+    }
+}
+
+impl Eq for GeometricSignature {}
+
+impl Hash for GeometricSignature {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+        self.level.hash(state);
+        self.position_signature.hash(state);
+    }
+}
+
+fn compute_unique_id(hash: &str, level: u32, position_signature: &[i32]) -> String {
+    if position_signature.is_empty() {
+        return hash.to_string();
+    }
+    use sha3::{Digest as _, Sha3_256};
+    let mut hasher = Sha3_256::new();
+    hasher.update(level.to_le_bytes());
+    for &v in position_signature {
+        hasher.update(v.to_le_bytes());
+    }
+    hex::encode(&hasher.finalize()[..16])
+}
+
+fn compute_unique_id_exact(level: u32, point: &HyperbolicPoint, dimension: usize) -> String {
+    use sha3::{Digest as _, Sha3_256};
+    let mut hasher = Sha3_256::new();
+    hasher.update(level.to_le_bytes());
+    for i in 0..dimension {
+        hasher.update(point.coords()[i].raw().to_le_bytes());
+    }
+    hex::encode(&hasher.finalize()[..16])
 }
 
 impl GeometricSignature {
     /// Create a new geometric signature.
     pub fn new(hash: String, level: u32, position_signature: Vec<i32>) -> Self {
+        let cached_id = compute_unique_id(&hash, level, &position_signature);
         Self {
             hash,
             level,
             position_signature,
+            cached_id,
         }
     }
 
@@ -64,10 +113,12 @@ impl GeometricSignature {
 
     /// Create a stub signature for data-only nodes (no geometric meaning).
     pub fn stub(unique_id: &str) -> Self {
+        let id = unique_id.to_string();
         Self {
-            hash: unique_id.to_string(),
+            hash: id.clone(),
             level: 0,
             position_signature: Vec::new(),
+            cached_id: id,
         }
     }
 
@@ -77,64 +128,55 @@ impl GeometricSignature {
         self.position_signature.is_empty()
     }
 
+    /// Borrow the precomputed unique node identifier without allocating or
+    /// re-hashing.
+    #[inline]
+    pub fn id(&self) -> &str {
+        &self.cached_id
+    }
+
     /// Get a unique node identifier, derived from level and position alone.
     ///
-    /// **Deliberately independent of the spatial index.** This digest used to
-    /// include `hash()` — the geometric bucket — which made every node's
-    /// identity a function of which bucket the index happened to choose, so
-    /// the index could not be changed without renaming every node. The bucket
-    /// hash is itself a function of the same position (it is the signature of
-    /// the containing bucket's centre), so it contributed no entropy: two
-    /// nodes sharing a level and a `position_signature` already shared a
-    /// bucket. Dropping it loses no discrimination and buys a swappable index.
-    ///
-    /// Uniqueness rests on `position_signature`, quantised at 2^-20 — the
-    /// resolution the hardening audit established (`quantize_1000` collided
-    /// for depth-2 cousins at a few hundred nodes; 2^-20 pushes the birthday
-    /// bound past millions).
+    /// **Deliberately independent of the spatial index.** Uniqueness rests on
+    /// `position_signature`, quantised at 2^-20 — pushing the birthday bound
+    /// past millions of nodes.
     ///
     /// For stub signatures (data-only nodes), returns the hash directly.
+    #[inline]
     pub fn unique_id(&self) -> String {
-        if self.position_signature.is_empty() {
-            // Stub signature — hash IS the unique_id
-            return self.hash.clone();
+        self.cached_id.clone()
+    }
+
+    /// Create the signature of an embedded node at `point`, `level` deep.
+    ///
+    /// `unique_id` digests `level` and the exact Q64.64 raw coordinate bits
+    /// (`5.4e-20` resolution), so siblings remain collision-free all the way to
+    /// `max_safe_radius` (depth 21 at `tau = 1`, where Euclidean sibling spacing
+    /// shrinks to `~1e-9`, well below `2^-20`). `position_signature` keeps the
+    /// `2^-20` quantized preview for diagnostics. No index is consulted: this
+    /// is a pure, cross-platform deterministic function of position and depth.
+    pub fn embedded(point: &HyperbolicPoint, dimension: usize, level: u32) -> Self {
+        let position_signature: Vec<i32> = (0..dimension)
+            .map(|i| constants::quantize_position(point.coords()[i]))
+            .collect();
+        let id = compute_unique_id_exact(level, point, dimension);
+        Self {
+            hash: id.clone(),
+            level,
+            position_signature,
+            cached_id: id,
         }
-        use sha3::{Sha3_256, Digest as _};
-        let mut hasher = Sha3_256::new();
-        hasher.update(self.level.to_le_bytes());
-        for &v in &self.position_signature {
-            hasher.update(v.to_le_bytes());
-        }
-        hex::encode(&hasher.finalize()[..16])
     }
 }
 
 impl Debug for GeometricSignature {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "GeometricSignature(hash={}, level={})",
-               &self.hash[0..8], self.level)
-    }
-}
-
-
-impl GeometricSignature {
-    /// Create the signature of an embedded node at `point`, `level` deep.
-    ///
-    /// The position signature is the point's first `dimension` coordinates
-    /// quantised at 2^-20; `hash` is set to the resulting `unique_id`, so for
-    /// an embedded signature the two agree. No index is consulted: this is a
-    /// pure function of position and depth.
-    pub fn embedded(point: &HyperbolicPoint, dimension: usize, level: u32) -> Self {
-        let position_signature: Vec<i32> = (0..dimension)
-            .map(|i| constants::quantize_position(point.coords()[i]))
-            .collect();
-        let mut signature = Self {
-            hash: String::new(),
-            level,
-            position_signature,
-        };
-        signature.hash = signature.unique_id();
-        signature
+        let prefix: String = self.hash.chars().take(8).collect();
+        write!(
+            f,
+            "GeometricSignature(hash={}, level={})",
+            prefix, self.level
+        )
     }
 }
 
@@ -152,8 +194,8 @@ mod tests {
         assert_eq!(signature.level(), 3);
         assert_eq!(signature.position_signature().len(), 2);
         assert!(!signature.is_stub());
-        // For an embedded signature the hash is the id.
         assert_eq!(signature.hash(), signature.unique_id());
+        assert_eq!(signature.id(), signature.unique_id());
     }
 
     #[test]
@@ -178,5 +220,16 @@ mod tests {
         let stub = GeometricSignature::stub("data-only-node");
         assert!(stub.is_stub());
         assert_eq!(stub.unique_id(), "data-only-node");
+        assert_eq!(stub.id(), "data-only-node");
+    }
+
+    #[test]
+    fn debug_format_survives_short_and_unicode_hashes() {
+        let short = GeometricSignature::stub("abc");
+        let empty = GeometricSignature::stub("");
+        let unicode = GeometricSignature::stub("αβγδεζηθι");
+        assert!(format!("{:?}", short).contains("abc"));
+        assert!(format!("{:?}", empty).contains("hash="));
+        assert!(format!("{:?}", unicode).contains("αβγδεζηθ"));
     }
 }

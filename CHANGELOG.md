@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.10.0 - 2026-12-01
+
+### Breaking / Changed
+
+- **Zero floating-point arithmetic in all production compute paths.** Purged
+  every remaining `f32`/`f64` operation from `CellIndex`, `SemanticDisk`,
+  `StoreConfig`, `Store::find_outliers`, and distance/pruning kernels. Public
+  APIs that previously accepted or returned `f64` (`StoreConfig::tau`,
+  `SemanticDisk` weights/queries, `SemanticOutlier`, `CellIndex::new`) now use
+  exact `g_math::fixed_point::Q64_64` throughout.
+- **g_math 0.7.3 → 0.7.7.** Picks up `g_math`'s fast fixed-point division,
+  square roots, and transcendentals (6–50× faster across primitives, spatial
+  queries, semantic VP-tree, and `SemanticDisk` — see `BENCHMARKS.md`).
+- **Removed unused legacy modules** (`error.rs`, `extension.rs`, `init.rs`,
+  `metrics.rs`, `registry.rs`, `utils.rs`), tightening the crate to its clean
+  core geometric surface and updating `CONTRACT.scn.md` to match.
+
+### Added
+
+- **WebAssembly (`wasm32-unknown-unknown`) support & CI gate (G20):** Guarded
+  `SystemTime` usage for `wasm32`, verified zero-warning `wasm32-unknown-unknown`
+  builds, and added a `wasm` job to `.github/workflows/ci.yml`.
+- **CI benchmark regression gate (G6):** Added `scripts/check_bench_regression.py`
+  and `.github/workflows/bench.yml` comparing base vs. head Criterion medians on
+  the same runner (+15% threshold with 95% CI check).
+- **Extreme-geometry verification suite (G21):** Added `tests/extreme_geometry.rs`
+  verifying deep-tree inserts up to `max_depth()` across multiple `tau` values,
+  clean refusal at `max_depth() + 1`, and brute-force k-NN parity at hyperbolic
+  radii `r = 20..1000` plus exterior disk projections.
+
+### Fixed
+
+- **Deep-tree sibling identity collisions (depth 18–21):** `GeometricSignature::embedded`
+  now digests `(level, exact Q64.64 raw bits)` instead of `2^-20` quantized
+  coordinates, eliminating probe exhaustion when inserting siblings near
+  `max_safe_radius`.
+- **Catastrophic cancellation & band-edge rounding in `CellIndex`:** Rewrote
+  `radial_bound` and `bound_for_gap` cancellation-free using positive
+  exponential ratios `cosh(r_q - r_e) = ½(e^{r_q}/e^{r_e} + e^{r_e}/e^{r_q})`
+  plus `2·sinh r_q·sinh r_e·sin²(Δθ/2)` with a `2^-30` band-edge rounding slack.
+- **Deep-pair precision in `hyperbolic_ratio_sq` / `hyperbolic_ratio`:** Added
+  exact 0-ULP unshifted Q0.128 `u128` two-step long division for deep pairs
+  (`den_sq < 2^-32`), eliminating right-shift precision loss near depth 20.
+- **Concurrent insert publication order:** `tree_tensor` now publishes into
+  `path_map` before `id_to_path`, preventing concurrent spatial queries from
+  observing a key before `exists(key)` / `get(key)` can resolve it.
+- **Hardening audit fixes:** Fixed `StripedLock` key normalization, `CellIndex`
+  concurrent churn safety, `SemanticDisk` cache isolation across stores, and
+  `Debug` slicing on non-ASCII `GeometricSignature` hashes.
+
 ## 0.9.1 - 2026-11-22
 
 ### Changed

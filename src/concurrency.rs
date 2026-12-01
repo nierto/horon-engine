@@ -66,8 +66,7 @@ impl<const N: usize> Default for StripedLock<N> {
     }
 }
 
-// StripedLock is Send+Sync because Mutex<()> is Send+Sync
-unsafe impl<const N: usize> Sync for StripedLock<N> {}
+// StripedLock is automatically Send + Sync because [Mutex<()>; N] is Send + Sync.
 
 #[cfg(test)]
 mod tests {
