@@ -14,15 +14,19 @@
 //! assert_eq!(data, b"Hello, world!");
 //! ```
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use g_math::fixed_point::Q64_64 as FixedPoint;
 
 use super::config::HTTStorageConfig;
 use super::constants::{OUTLIER_KNN, OUTLIER_MIN_POPULATION};
-use super::metric_tree::{EuclideanMetric, MetricVpTree};
+use super::hyperbolic_geometry::HyperbolicPoint;
+use super::metric_tree::{hyperbolic_ratio_sq, EuclideanMetric, MetricVpTree};
+use super::placement::PlacementProvider;
 use super::storage::{HTTStorage, NodeInfo};
 use super::tensor_network::HyperbolicTensorNetwork;
 use super::tree_tensor::IntegrationError;
@@ -30,6 +34,27 @@ use super::tree_tensor::IntegrationError;
 // ---------------------------------------------------------------------------
 // StoreError
 // ---------------------------------------------------------------------------
+
+/// Max-heap element ordered by `(score, key)` so the worst of the top-k sits
+/// at the top of a `BinaryHeap` regardless of the payload type `T`.
+struct HeapEntry<T>(FixedPoint, String, T);
+
+impl<T> PartialEq for HeapEntry<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && self.1 == other.1
+    }
+}
+impl<T> Eq for HeapEntry<T> {}
+impl<T> PartialOrd for HeapEntry<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl<T> Ord for HeapEntry<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp(&other.0).then_with(|| self.1.cmp(&other.1))
+    }
+}
 
 /// Simplified error type for Store operations.
 #[derive(Debug)]
@@ -101,12 +126,17 @@ impl From<IntegrationError> for StoreError {
 pub struct StoreConfig {
     capacity: usize,
     tau: FixedPoint,
+    placement_provider: Option<Arc<dyn PlacementProvider>>,
 }
 
 impl StoreConfig {
     /// Create a new config with default capacity (10,000 nodes).
     pub fn new() -> Self {
-        Self { capacity: 10_000, tau: FixedPoint::from_int(0) }
+        Self {
+            capacity: 10_000,
+            tau: FixedPoint::from_int(0),
+            placement_provider: None,
+        }
     }
 
     /// Set the expected number of in-memory nodes.
@@ -126,6 +156,17 @@ impl StoreConfig {
     /// between siblings.
     pub fn tau(mut self, t: FixedPoint) -> Self {
         self.tau = t;
+        self
+    }
+
+    /// Attach an optional pluggable [`PlacementProvider`] (G29).
+    ///
+    /// Default (`None`) uses classic planar Sarkar placement with zero
+    /// trait-dispatch overhead. When a provider returns non-planar (`d > 2`)
+    /// coordinates, spatial queries automatically route through a
+    /// full-dimensional hyperbolic VP-tree.
+    pub fn placement_provider(mut self, provider: Arc<dyn PlacementProvider>) -> Self {
+        self.placement_provider = Some(provider);
         self
     }
 
@@ -217,8 +258,9 @@ impl Store {
 
     /// Create a new Store with custom configuration.
     pub fn with_config(config: StoreConfig) -> Self {
+        let htt_cfg = config.to_htt_config();
         Self {
-            inner: HTTStorage::new(config.to_htt_config()),
+            inner: HTTStorage::new_with_placement(htt_cfg, config.placement_provider),
         }
     }
 
@@ -249,6 +291,42 @@ impl Store {
     pub fn put_positioned(&self, key: &str, data: &[u8], child_index: u32) -> Result<(), StoreError> {
         self.inner.store_positioned(key, data, None, child_index)?;
         Ok(())
+    }
+
+    /// Store data at `key` with an explicit exact Q64.64 Poincaré-ball position
+    /// (G29 pluggable placement seam).
+    ///
+    /// Upsert semantics: if `key` already exists, updates its payload and moves
+    /// it to `position`. If `position` has non-zero coordinates beyond the 2D
+    /// plane (`position[2..] != 0`), spatial queries automatically route
+    /// through the full-dimensional hyperbolic VP-tree.
+    pub fn put_with_position(
+        &self,
+        key: &str,
+        data: &[u8],
+        position: &[FixedPoint],
+    ) -> Result<(), StoreError> {
+        self.inner.store_with_position(key, data, None, position)?;
+        Ok(())
+    }
+
+    /// Move an existing key (embedded or data-only) to an explicit exact Q64.64
+    /// Poincaré-ball coordinate, preserving its payload, metadata, children,
+    /// and semantic coordinates (G29).
+    pub fn set_position(&self, key: &str, position: &[FixedPoint]) -> Result<(), StoreError> {
+        self.inner.set_position(key, position)?;
+        Ok(())
+    }
+
+    /// Returns `true` when at least one embedded node occupies non-planar
+    /// (`d > 2`) coordinates and spatial queries (`nearest`, `nearest_k`,
+    /// `neighbors`, `find_within`) are automatically routed through the
+    /// full-dimensional hyperbolic VP-tree rather than the planar `CellIndex`.
+    pub fn uses_non_planar_index(&self) -> bool {
+        self.inner
+            .shared_htt()
+            .tensor_network()
+            .uses_non_planar_index()
     }
 
     /// Retrieve data by key.
@@ -389,6 +467,292 @@ impl Store {
     /// **Cost**: as `nearest_k()`, from the queried node's own position.
     pub fn neighbors(&self, path: &str, k: usize) -> Result<Vec<String>, StoreError> {
         Ok(self.inner.find_nearest(path, k)?)
+    }
+
+    // -----------------------------------------------------------------------
+    // Subtree-scoped spatial & semantic queries + geodesic interpolation (G22)
+    // -----------------------------------------------------------------------
+
+    /// Normalize a subtree prefix to canonical leading-slash, no-trailing-slash
+    /// form (except `"/"`).
+    fn normalize_prefix(prefix: &str) -> String {
+        let trimmed = prefix.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "/" {
+            "/".to_string()
+        } else if trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else {
+            format!("/{}", trimmed)
+        }
+    }
+
+    /// Collect the normalized keys in the subtree rooted at `norm_prefix`
+    /// (`norm_prefix` itself if it exists, plus all strict descendants).
+    fn subtree_keys(&self, norm_prefix: &str) -> Result<Vec<String>, StoreError> {
+        let mut keys = self.list(norm_prefix)?;
+        if self.exists(norm_prefix) {
+            keys.push(norm_prefix.to_string());
+        }
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
+    }
+
+    /// Find the `k` nearest embedded nodes within the subtree rooted at `prefix`
+    /// (`prefix` itself if present, plus all descendants under `prefix/`).
+    ///
+    /// Exact: filters candidates in squared Möbius-ratio space (strictly
+    /// monotone in hyperbolic distance, avoiding per-candidate `sqrt` and
+    /// `atanh`) and computes exact Q64.64 `hyperbolic_distance` on the `k`
+    /// winners. Ties break deterministically by `(distance, key)`.
+    ///
+    /// When `prefix` normalizes to `"/"`, delegates directly to [`Store::nearest_k`]
+    /// (the cell index).
+    pub fn nearest_in_subtree(
+        &self,
+        prefix: &str,
+        coords: &[FixedPoint],
+        k: usize,
+    ) -> Result<Vec<(String, FixedPoint)>, StoreError> {
+        let expected_dim = self.inner.dimension();
+        if coords.len() != expected_dim {
+            return Err(StoreError::InvalidOperation(format!(
+                "query has {} coordinates but the store dimension is {}",
+                coords.len(),
+                expected_dim
+            )));
+        }
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let norm_prefix = Self::normalize_prefix(prefix);
+        if norm_prefix == "/" {
+            let mut results = self.nearest_k(coords, k)?;
+            results.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            return Ok(results);
+        }
+
+        let query = HyperbolicPoint::from_slice(coords);
+        let q_norm_sq = query.coords().length_squared();
+        let keys = self.subtree_keys(&norm_prefix)?;
+
+        // Max-heap on `(ratio_sq, key)` so the worst among the top-k sits on top.
+        let mut heap: BinaryHeap<HeapEntry<HyperbolicPoint>> =
+            BinaryHeap::with_capacity(k + 1);
+        for key in keys {
+            let Ok(pt) = self.position_fixed(&key) else {
+                continue; // data-only nodes have no hyperbolic position
+            };
+            let r_sq = hyperbolic_ratio_sq(&query, q_norm_sq, &pt, pt.coords().length_squared());
+            if heap.len() < k {
+                heap.push(HeapEntry(r_sq, key, pt));
+            } else if let Some(top) = heap.peek() {
+                if r_sq < top.0 || (r_sq == top.0 && key < top.1) {
+                    heap.pop();
+                    heap.push(HeapEntry(r_sq, key, pt));
+                }
+            }
+        }
+
+        let mut results: Vec<(String, FixedPoint)> = heap
+            .into_iter()
+            .map(|HeapEntry(_, key, pt)| (key, query.hyperbolic_distance(&pt)))
+            .collect();
+        results.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(results)
+    }
+
+    /// Find the `k` nearest nodes by Euclidean semantic distance over `dim_range`,
+    /// restricted to the subtree rooted at `prefix` (`prefix` itself if present,
+    /// plus all descendants under `prefix/`).
+    ///
+    /// Exact: ranks candidates in squared-distance space with a reusable scratch
+    /// buffer and pays `sqrt` only on the `k` winners, breaking ties
+    /// deterministically by `(distance, key)`.
+    ///
+    /// When `prefix` normalizes to `"/"`, delegates directly to
+    /// [`Store::nearest_semantic`] (using the delta-overlay VP-tree above the
+    /// index floor).
+    pub fn nearest_semantic_in_subtree(
+        &self,
+        prefix: &str,
+        query_coords: &[u8],
+        k: usize,
+        dim_range: Range<usize>,
+    ) -> Result<Vec<(String, FixedPoint)>, StoreError> {
+        if query_coords.len() % 16 != 0 {
+            return Err(StoreError::InvalidOperation(format!(
+                "semantic query coordinates must be a multiple of 16 bytes; got {} bytes",
+                query_coords.len()
+            )));
+        }
+        Self::check_slice(&dim_range, query_coords.len() / 16, "query vector")?;
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+
+        let norm_prefix = Self::normalize_prefix(prefix);
+        if norm_prefix == "/" {
+            return self.nearest_semantic(query_coords, k, dim_range);
+        }
+
+        let query = HyperbolicTensorNetwork::decode_semantic_slice(query_coords, &dim_range);
+        let keys = self.subtree_keys(&norm_prefix)?;
+        let mut cand_buf = Vec::with_capacity(query.len());
+        let mut heap: BinaryHeap<(FixedPoint, String, Vec<FixedPoint>)> =
+            BinaryHeap::with_capacity(k + 1);
+
+        for key in keys {
+            let Ok(raw) = self.inner.get_semantic(&key) else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            cand_buf.clear();
+            for dim in dim_range.clone() {
+                cand_buf.push(HyperbolicTensorNetwork::decode_semantic_dim(&raw, dim));
+            }
+            let dist_sq = g_math::fixed_point::imperative::fused::euclidean_distance_squared(
+                &query, &cand_buf,
+            );
+            if heap.len() < k {
+                heap.push((dist_sq, key, cand_buf.clone()));
+            } else if let Some((top_d, top_k, _)) = heap.peek() {
+                if dist_sq < *top_d || (dist_sq == *top_d && key < *top_k) {
+                    heap.pop();
+                    heap.push((dist_sq, key, cand_buf.clone()));
+                }
+            }
+        }
+
+        let mut results: Vec<(String, FixedPoint)> = heap
+            .into_iter()
+            .map(|(_, key, coords)| {
+                let d = g_math::fixed_point::imperative::fused::euclidean_distance(&query, &coords);
+                (key, d)
+            })
+            .collect();
+        results.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(results)
+    }
+
+    /// Compute the exact Q64.64 hyperbolic midpoint between two arbitrary
+    /// Poincaré-ball points `a` and `b`.
+    pub fn hyperbolic_midpoint_points(
+        a: &[FixedPoint],
+        b: &[FixedPoint],
+    ) -> Result<Vec<FixedPoint>, StoreError> {
+        if a.is_empty() || a.len() != b.len() {
+            return Err(StoreError::InvalidOperation(format!(
+                "points must be non-empty and have matching dimensions (got {} and {})",
+                a.len(),
+                b.len()
+            )));
+        }
+        let pa = HyperbolicPoint::from_slice(a);
+        let pb = HyperbolicPoint::from_slice(b);
+        let mid = pa.hyperbolic_midpoint(&pb);
+        Ok(mid.coords().iter().copied().collect())
+    }
+
+    /// Compute the exact Q64.64 hyperbolic midpoint between two embedded nodes
+    /// `key_a` and `key_b`.
+    pub fn hyperbolic_midpoint(
+        &self,
+        key_a: &str,
+        key_b: &str,
+    ) -> Result<Vec<FixedPoint>, StoreError> {
+        let pa = self.position_fixed(key_a)?;
+        let pb = self.position_fixed(key_b)?;
+        let mid = pa.hyperbolic_midpoint(&pb);
+        Ok(mid.coords().iter().copied().collect())
+    }
+
+    /// Sample `steps + 1` points equally spaced in hyperbolic arc length along
+    /// the exact geodesic connecting arbitrary Poincaré-ball points `a` and `b`.
+    ///
+    /// Pure Q64.64 fixed point; returns `InvalidOperation` if `steps == 0` or
+    /// dimensions disagree.
+    pub fn geodesic_path_points(
+        a: &[FixedPoint],
+        b: &[FixedPoint],
+        steps: usize,
+    ) -> Result<Vec<Vec<FixedPoint>>, StoreError> {
+        if a.is_empty() || a.len() != b.len() {
+            return Err(StoreError::InvalidOperation(format!(
+                "points must be non-empty and have matching dimensions (got {} and {})",
+                a.len(),
+                b.len()
+            )));
+        }
+        if steps == 0 || steps > 1_000_000 {
+            return Err(StoreError::InvalidOperation(format!(
+                "geodesic steps must be in 1..=1_000_000 (got {})",
+                steps
+            )));
+        }
+        let pa = HyperbolicPoint::from_slice(a);
+        let pb = HyperbolicPoint::from_slice(b);
+        Ok(pa
+            .geodesic_path(&pb, steps)
+            .into_iter()
+            .map(|p| p.coords().iter().copied().collect())
+            .collect())
+    }
+
+    /// Sample `steps + 1` points equally spaced in hyperbolic arc length along
+    /// the exact geodesic from embedded node `key_a` (`t = 0`) to `key_b` (`t = 1`).
+    pub fn geodesic_path(
+        &self,
+        key_a: &str,
+        key_b: &str,
+        steps: usize,
+    ) -> Result<Vec<Vec<FixedPoint>>, StoreError> {
+        if steps == 0 || steps > 1_000_000 {
+            return Err(StoreError::InvalidOperation(format!(
+                "geodesic steps must be in 1..=1_000_000 (got {})",
+                steps
+            )));
+        }
+        let pa = self.position_fixed(key_a)?;
+        let pb = self.position_fixed(key_b)?;
+        Ok(pa
+            .geodesic_path(&pb, steps)
+            .into_iter()
+            .map(|p| p.coords().iter().copied().collect())
+            .collect())
+    }
+
+    /// Walk the exact hyperbolic geodesic from `key_a` to `key_b` in `steps`
+    /// increments and return the `k_per_step` nearest stored nodes at each
+    /// parameter value `t = i / steps` — surfaces bridge concepts lying
+    /// geometrically along the shortest path between two branches.
+    pub fn geodesic_corridor(
+        &self,
+        key_a: &str,
+        key_b: &str,
+        steps: usize,
+        k_per_step: usize,
+    ) -> Result<Vec<(FixedPoint, Vec<(String, FixedPoint)>)>, StoreError> {
+        let path = self.geodesic_path(key_a, key_b, steps)?;
+        let steps_fp = FixedPoint::from_int(steps as i32);
+        let mut out = Vec::with_capacity(path.len());
+        for (i, coords) in path.iter().enumerate() {
+            let t = if i == steps {
+                FixedPoint::from_int(1)
+            } else {
+                FixedPoint::from_int(i as i32) / steps_fp
+            };
+            let mut near = if k_per_step == 0 {
+                Vec::new()
+            } else {
+                self.nearest_k(coords, k_per_step)?
+            };
+            near.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            out.push((t, near));
+        }
+        Ok(out)
     }
 
     // -----------------------------------------------------------------------
@@ -671,6 +1035,265 @@ impl Store {
         Ok(upgraded)
     }
 
+    /// Parallel disjoint-subtree bulk embedding (G28), guaranteed **bit-identical**
+    /// to [`Store::embed_all`].
+    ///
+    /// Embeds the shallow frontier sequentially in sorted order until disjoint
+    /// subtree roots fan out, then embeds each independent subtree concurrently
+    /// across `std::thread::available_parallelism()` workers using
+    /// `std::thread::scope` (no extra dependencies; falls back cleanly to
+    /// sequential execution on `wasm32`).
+    ///
+    /// Because every parent's children are always embedded in identical sorted
+    /// order and Sarkar placement depends only on `(parent_position, child_index, tau)`,
+    /// every node lands at the exact same 128-bit Q64.64 Poincaré coordinates as
+    /// sequential [`Store::embed_all`].
+    pub fn embed_all_parallel(&self, prefix: &str) -> Result<usize, StoreError> {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        self.embed_all_parallel_with_threads(prefix, threads)
+    }
+
+    /// Parallel disjoint-subtree bulk embedding with an explicit worker count.
+    ///
+    /// `threads <= 1` (or `wasm32`) runs the identical sorted sequential path.
+    pub fn embed_all_parallel_with_threads(
+        &self,
+        prefix: &str,
+        threads: usize,
+    ) -> Result<usize, StoreError> {
+        let norm_prefix = Self::normalize_prefix(prefix);
+        let mut upgraded = 0usize;
+        if self.exists(&norm_prefix) && self.embed_existing(&norm_prefix)? {
+            upgraded += 1;
+        }
+
+        let mut keys = self.list(&norm_prefix)?;
+        if keys.is_empty() {
+            return Ok(upgraded);
+        }
+        keys.sort();
+
+        #[cfg(target_arch = "wasm32")]
+        let effective_threads = {
+            let _ = threads;
+            1usize
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let effective_threads = threads.max(1);
+
+        if effective_threads <= 1 || keys.len() < 16 {
+            for key in keys {
+                if self.embed_existing(&key)? {
+                    upgraded += 1;
+                }
+            }
+            return Ok(upgraded);
+        }
+
+        let min_depth = keys
+            .iter()
+            .map(|k| key_depth(k))
+            .min()
+            .unwrap_or(1);
+        let max_depth = keys
+            .iter()
+            .map(|k| key_depth(k))
+            .max()
+            .unwrap_or(min_depth);
+
+        // Choose the shallowest frontier depth where disjoint subtrees fan out
+        // cleanly across workers.
+        let mut split_depth = min_depth;
+        for d in min_depth..=max_depth {
+            let mut roots: HashSet<&str> = HashSet::new();
+            for k in &keys {
+                if key_depth(k) >= d {
+                    roots.insert(ancestor_at_depth(k, d));
+                }
+            }
+            split_depth = d;
+            if roots.len() >= effective_threads {
+                break;
+            }
+        }
+
+        // Phase 1: embed all keys up to and including `split_depth` sequentially
+        // in exact sorted order so every frontier root has bit-identical placement.
+        let mut buckets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for key in keys {
+            if key_depth(&key) <= split_depth {
+                if self.embed_existing(&key)? {
+                    upgraded += 1;
+                }
+            } else {
+                let root = ancestor_at_depth(&key, split_depth).to_string();
+                buckets.entry(root).or_default().push(key);
+            }
+        }
+
+        if buckets.is_empty() {
+            return Ok(upgraded);
+        }
+        if buckets.len() == 1 {
+            for (_, bucket) in buckets {
+                for key in bucket {
+                    if self.embed_existing(&key)? {
+                        upgraded += 1;
+                    }
+                }
+            }
+            return Ok(upgraded);
+        }
+
+        // Phase 2: pack disjoint subtrees across `worker_count` lanes (largest
+        // subtrees assigned first for balanced load; each subtree stays intact
+        // in sorted order inside one lane).
+        let worker_count = effective_threads.min(buckets.len());
+        let mut ordered_buckets: Vec<Vec<String>> = buckets.into_values().collect();
+        ordered_buckets.sort_by(|a, b| b.len().cmp(&a.len()));
+
+        let mut lanes: Vec<Vec<Vec<String>>> = (0..worker_count).map(|_| Vec::new()).collect();
+        let mut lane_loads: Vec<usize> = vec![0; worker_count];
+        for bucket in ordered_buckets {
+            let best = lane_loads
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, &load)| load)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            lane_loads[best] += bucket.len();
+            lanes[best].push(bucket);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let lane_results: Vec<Result<usize, StoreError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = lanes
+                    .into_iter()
+                    .map(|lane| {
+                        scope.spawn(move || {
+                            let mut local = 0usize;
+                            for bucket in lane {
+                                for key in bucket {
+                                    if self.embed_existing(&key)? {
+                                        local += 1;
+                                    }
+                                }
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(StoreError::Internal(
+                                "embed_all_parallel worker thread panicked".to_string(),
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+            for r in lane_results {
+                upgraded += r?;
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            for lane in lanes {
+                for bucket in lane {
+                    for key in bucket {
+                        if self.embed_existing(&key)? {
+                            upgraded += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(upgraded)
+    }
+
+    /// Warm one or more semantic slice VP-trees concurrently (G28).
+    ///
+    /// Deduplicates identical slice ranges, validates every range (`start < end`),
+    /// and builds all uncached slices in parallel via `std::thread::scope`
+    /// (sequential on `wasm32`). No-op when the store has fewer nodes than
+    /// `SEMANTIC_INDEX_MIN_NODES`. Returns how many VP-trees were freshly built.
+    pub fn warm_semantic_slices(&self, slices: &[Range<usize>]) -> Result<usize, StoreError> {
+        let mut unique: Vec<Range<usize>> = Vec::with_capacity(slices.len());
+        let mut seen: HashSet<(usize, usize)> = HashSet::new();
+        for r in slices {
+            if r.start >= r.end {
+                return Err(StoreError::InvalidOperation(format!(
+                    "dimension range {}..{} is empty",
+                    r.start, r.end
+                )));
+            }
+            if seen.insert((r.start, r.end)) {
+                unique.push(r.clone());
+            }
+        }
+        if unique.is_empty() {
+            return Ok(0);
+        }
+
+        let tn = self.inner.shared_htt().tensor_network();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut built = 0usize;
+            for r in &unique {
+                if tn.warm_semantic_slice(r) {
+                    built += 1;
+                }
+            }
+            Ok(built)
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(unique.len());
+            if workers <= 1 {
+                let mut built = 0usize;
+                for r in &unique {
+                    if tn.warm_semantic_slice(r) {
+                        built += 1;
+                    }
+                }
+                return Ok(built);
+            }
+            let chunk_size = unique.len().div_ceil(workers);
+            let counts: Vec<usize> = std::thread::scope(|scope| {
+                let handles: Vec<_> = unique
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            let mut local = 0usize;
+                            for r in chunk {
+                                if tn.warm_semantic_slice(r) {
+                                    local += 1;
+                                }
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or(0))
+                    .collect()
+            });
+            Ok(counts.into_iter().sum())
+        }
+    }
+
     /// The hyperbolic (Poincaré) position of a stored key.
     ///
     /// Errors for unknown keys and for data-only nodes (no embedding).
@@ -753,6 +1376,35 @@ impl Store {
     }
 }
 
+/// Depth of a normalized path (`"/"` → 0, `"/a"` → 1, `"/a/b"` → 2).
+fn key_depth(key: &str) -> usize {
+    if key == "/" {
+        0
+    } else {
+        key.bytes().filter(|&b| b == b'/').count()
+    }
+}
+
+/// Ancestor prefix of a normalized path at `depth >= 1`
+/// (e.g. `ancestor_at_depth("/a/b/c", 2) == "/a/b"`).
+fn ancestor_at_depth(key: &str, depth: usize) -> &str {
+    if depth == 0 {
+        return "/";
+    }
+    let mut seen = 0usize;
+    for (idx, b) in key.bytes().enumerate() {
+        if b == b'/' {
+            if seen == depth {
+                return &key[..idx];
+            }
+            seen += 1;
+        }
+    }
+    key
+}
+
+/// Compute the lowest common ancestor path and tree path hop count between two
+/// normalized slash-delimited keys (e.g. `"/a/b/c"` and `"/a/d"` → `("/a", 3)`).
 impl Default for Store {
     fn default() -> Self {
         Self::new()

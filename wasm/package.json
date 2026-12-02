@@ -1,0 +1,29 @@
+{
+  "name": "@geodineum/horon-wasm",
+  "version": "0.11.0",
+  "description": "Zero-copy WebAssembly bindings for horon-engine (0-ULP deterministic hyperbolic Poincaré store, semantic disk, subtrees & geodesics)",
+  "type": "module",
+  "main": "./js/index.mjs",
+  "types": "./js/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./js/index.d.ts",
+      "import": "./js/index.mjs"
+    }
+  },
+  "files": [
+    "js/index.mjs",
+    "js/index.d.ts",
+    "horon_wasm.wasm"
+  ],
+  "scripts": {
+    "build": "bash ./build.sh",
+    "test": "node ./test.mjs"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nierto/horon-engine.git",
+    "directory": "wasm"
+  }
+}

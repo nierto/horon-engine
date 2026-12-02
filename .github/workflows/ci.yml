@@ -54,3 +54,13 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
         run: cargo check --target wasm32-unknown-unknown --lib
+
+      - name: Setup Node.js for horon-wasm verification
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build and verify horon-wasm (0-ULP parity suite)
+        run: |
+          bash wasm/build.sh
+          node wasm/test.mjs

@@ -15,6 +15,10 @@ pub const SEMANTIC_INDEX_MIN_NODES: usize = 256;
 /// Eviction is deterministic (lowest key first), not wall-clock LRU.
 pub const SEMANTIC_INDEX_MAX_SLICES: usize = 16;
 
+/// Maximum number of buffered semantic mutations served via the exact delta
+/// overlay before a slice VP-tree is rebuilt from scratch (G23).
+pub const SEMANTIC_INDEX_DELTA_MAX: usize = 128;
+
 /// Minimum population for `find_outliers`: z-scores over fewer nodes
 /// are statistically meaningless, so smaller populations return no outliers.
 pub const OUTLIER_MIN_POPULATION: usize = 5;

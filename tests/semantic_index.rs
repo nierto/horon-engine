@@ -162,3 +162,186 @@ fn ties_break_deterministically_by_key() {
     );
     assert!(r1.iter().all(|(_, d)| *d == g_math::fixed_point::Q64_64::from_int(0)));
 }
+
+/// G23: Interleaved writes, deletes, clears, and queries must match the
+/// brute-force reference to 0 ULP on EVERY step while keeping the VP-tree
+/// warm (zero rebuilds) until mutations exceed `SEMANTIC_INDEX_DELTA_MAX`.
+#[test]
+fn delta_overlay_matches_reference_across_interleaved_mutations_and_threshold() {
+    use horon_engine::constants::SEMANTIC_INDEX_DELTA_MAX;
+
+    let n = SEMANTIC_INDEX_MIN_NODES + 80;
+    let (store, mut written) = build_store(n, 4, 2026);
+    let range = 16..20usize;
+    let mut lcg = Lcg(0xBEEF_CAFE);
+
+    // Warm the index (1 build).
+    let q0 = coords(&[10, -20, 30, -40]);
+    let got0 = store.nearest_semantic(&q0, 10, range.clone()).unwrap();
+    assert_eq!(got0, reference_knn(&written, &q0, 10, range.clone()));
+    let net = store.inner().shared_htt().tensor_network();
+    assert_eq!(net.semantic_index_build_count(), 1);
+
+    // Perform up to SEMANTIC_INDEX_DELTA_MAX interleaved mutations:
+    // mix of updates, new inserts, deletes of top-1 winners, clears, and embed_existing.
+    for step in 0..SEMANTIC_INDEX_DELTA_MAX {
+        let query_vals: Vec<i32> = (0..4).map(|_| lcg.next()).collect();
+        let query = coords(&query_vals);
+
+        match step % 5 {
+            0 => {
+                // Update an existing key to sit close to the query.
+                let target = format!("/n/{:05}", (step * 7) % n);
+                if written.contains_key(&target) {
+                    let new_c = coords(&[
+                        query_vals[0] + 1,
+                        query_vals[1],
+                        query_vals[2],
+                        query_vals[3],
+                    ]);
+                    store.set_semantic(&target, new_c.clone()).unwrap();
+                    written.insert(target, new_c);
+                }
+            }
+            1 => {
+                // Insert a brand-new key with semantic coords.
+                let fresh = format!("/n/new_{:04}", step);
+                store.put_data_only(&fresh, b"fresh").unwrap();
+                let new_c = coords(&query_vals);
+                store.set_semantic(&fresh, new_c.clone()).unwrap();
+                written.insert(fresh, new_c);
+            }
+            2 => {
+                // Delete the current nearest neighbor!
+                let cur = store.nearest_semantic(&query, 1, range.clone()).unwrap();
+                if let Some((victim, _)) = cur.first() {
+                    store.remove(victim).unwrap();
+                    written.remove(victim);
+                }
+            }
+            3 => {
+                // Clear semantic coords on an existing key.
+                let target = format!("/n/{:05}", (step * 13 + 3) % n);
+                if written.contains_key(&target) {
+                    store.set_semantic(&target, Vec::new()).unwrap();
+                    written.remove(&target);
+                }
+            }
+            _ => {
+                // Repeatedly update the same hot key (tests deduplication) +
+                // embed an existing data-only node (must not tombstone it).
+                let hot = "/n/00001".to_string();
+                if written.contains_key(&hot) {
+                    let new_c = coords(&[step as i32, -5, 12, 3]);
+                    store.set_semantic(&hot, new_c.clone()).unwrap();
+                    written.insert(hot.clone(), new_c);
+                    let _ = store.embed_existing(&hot);
+                }
+            }
+        }
+
+        // Exact 0-ULP parity on EVERY single step.
+        let got = store.nearest_semantic(&query, 10, range.clone()).unwrap();
+        let want = reference_knn(&written, &query, 10, range.clone());
+        assert_eq!(got, want, "delta overlay mismatch at step {}", step);
+    }
+
+    // All mutations within SEMANTIC_INDEX_DELTA_MAX distinct keys were served
+    // without a single VP-tree rebuild!
+    assert_eq!(
+        net.semantic_index_build_count(),
+        1,
+        "delta overlay should have avoided rebuilding within SEMANTIC_INDEX_DELTA_MAX"
+    );
+
+    // Push distinct mutated keys past SEMANTIC_INDEX_DELTA_MAX -> clean rebuild on next query.
+    for j in 0..(SEMANTIC_INDEX_DELTA_MAX + 5) {
+        let k = format!("/n/overflow_{:04}", j);
+        store.put_data_only(&k, b"x").unwrap();
+        let oc = coords(&[42, j as i32, 42, 42]);
+        store.set_semantic(&k, oc.clone()).unwrap();
+        written.insert(k, oc);
+    }
+
+    let q_after = coords(&[42, 0, 42, 42]);
+    let got_after = store.nearest_semantic(&q_after, 10, range.clone()).unwrap();
+    assert_eq!(got_after, reference_knn(&written, &q_after, 10, range.clone()));
+    assert_eq!(
+        net.semantic_index_build_count(),
+        2,
+        "crossing SEMANTIC_INDEX_DELTA_MAX distinct keys should trigger one clean rebuild"
+    );
+}
+
+#[test]
+fn delta_overlay_handles_concurrent_writers_and_readers() {
+    use std::sync::Arc;
+    use std::thread;
+
+    let store = Arc::new(Store::new());
+    let range = 0..4;
+    for i in 0..320usize {
+        let k = format!("/c/node_{:04}", i);
+        store.put_data_only(&k, b"v").unwrap();
+        store
+            .set_semantic(&k, coords(&[(i % 19) as i32, (i / 19) as i32, (i % 7) as i32, 0]))
+            .unwrap();
+    }
+    // Warm the VP-tree before launching concurrent readers + writers.
+    let q0 = coords(&[5, 5, 2, 0]);
+    let _ = store.nearest_semantic(&q0, 5, range.clone()).unwrap();
+
+    let mut handles = Vec::new();
+    // 4 writer threads updating, inserting, and deleting across the delta threshold.
+    for w in 0..4usize {
+        let s = Arc::clone(&store);
+        handles.push(thread::spawn(move || {
+            for step in 0..60usize {
+                let target = format!("/c/node_{:04}", (w * 60 + step) % 320);
+                s.set_semantic(
+                    &target,
+                    coords(&[(step % 15) as i32, w as i32, (step % 5) as i32, 1]),
+                )
+                .unwrap();
+                let extra = format!("/c/w{}_extra_{:03}", w, step);
+                s.put_data_only(&extra, b"e").unwrap();
+                s.set_semantic(&extra, coords(&[w as i32, step as i32, 3, 2]))
+                    .unwrap();
+                if step % 3 == 0 {
+                    let _ = s.remove(&extra);
+                }
+            }
+        }));
+    }
+    // 4 reader threads querying continuously during concurrent mutations.
+    for r in 0..4usize {
+        let s = Arc::clone(&store);
+        handles.push(thread::spawn(move || {
+            for step in 0..80usize {
+                let q = coords(&[(step % 17) as i32, r as i32, (step % 5) as i32, 1]);
+                let hits = s.nearest_semantic(&q, 10, 0..4).unwrap();
+                assert_eq!(hits.len(), 10);
+                for win in hits.windows(2) {
+                    assert!(
+                        win[0].1 < win[1].1 || (win[0].1 == win[1].1 && win[0].0 < win[1].0),
+                        "concurrent nearest_semantic returned unsorted hits: {:?}",
+                        hits
+                    );
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+
+    // Post-quiescence: indexed result MUST match brute-force scan bit-for-bit.
+    let net = store.inner().shared_htt().tensor_network();
+    for probe in 0..10i32 {
+        let q = coords(&[probe, probe % 4, probe % 3, 1]);
+        let indexed = store.nearest_semantic(&q, 12, range.clone()).unwrap();
+        let scan = net.nearest_semantic_scan(&q, 12, &range);
+        assert_eq!(indexed, scan, "post-concurrency mismatch on probe {}", probe);
+    }
+}

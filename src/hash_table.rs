@@ -167,6 +167,35 @@ impl GeometricSignature {
             cached_id: id,
         }
     }
+
+    /// Create an embedded signature disambiguated by `key` when a custom
+    /// placement intentionally assigns two distinct keys to identical
+    /// Poincaré coordinates at the same level.
+    pub fn embedded_disambiguated(
+        point: &HyperbolicPoint,
+        dimension: usize,
+        level: u32,
+        key: &str,
+    ) -> Self {
+        use sha3::{Digest as _, Sha3_256};
+        let position_signature: Vec<i32> = (0..dimension)
+            .map(|i| constants::quantize_position(point.coords()[i]))
+            .collect();
+        let mut hasher = Sha3_256::new();
+        hasher.update(level.to_le_bytes());
+        for i in 0..dimension {
+            hasher.update(point.coords()[i].raw().to_le_bytes());
+        }
+        hasher.update(b"key:");
+        hasher.update(key.as_bytes());
+        let id = hex::encode(&hasher.finalize()[..16]);
+        Self {
+            hash: id.clone(),
+            level,
+            position_signature,
+            cached_id: id,
+        }
+    }
 }
 
 impl Debug for GeometricSignature {

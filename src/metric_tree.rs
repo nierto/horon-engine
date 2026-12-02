@@ -544,6 +544,36 @@ impl<P> MetricVpTree<P> {
     /// `metric` must be the same metric the tree was built with — pruning is
     /// unsound otherwise (see module docs).
     pub fn knn<M: Metric<P>>(&self, query: &P, k: usize, metric: &M) -> Vec<(String, FixedPoint)> {
+        self.knn_with_exclusion(query, k, metric, None)
+    }
+
+    /// Like [`Self::knn`], but skips admitting any entry whose `unique_id` is
+    /// present in `excluded` (while still using vantage-point triangle
+    /// inequality bounds, which hold identically for excluded vantage points).
+    ///
+    /// Used by the incremental delta-overlay semantic index (G23) so stale or
+    /// tombstoned keys never inflate the search ring or displace true winners.
+    pub fn knn_excluding<M: Metric<P>>(
+        &self,
+        query: &P,
+        k: usize,
+        metric: &M,
+        excluded: &std::collections::HashSet<&str>,
+    ) -> Vec<(String, FixedPoint)> {
+        if excluded.is_empty() {
+            self.knn_with_exclusion(query, k, metric, None)
+        } else {
+            self.knn_with_exclusion(query, k, metric, Some(excluded))
+        }
+    }
+
+    fn knn_with_exclusion<M: Metric<P>>(
+        &self,
+        query: &P,
+        k: usize,
+        metric: &M,
+        excluded: Option<&std::collections::HashSet<&str>>,
+    ) -> Vec<(String, FixedPoint)> {
         if k == 0 {
             return Vec::new();
         }
@@ -552,7 +582,7 @@ impl<P> MetricVpTree<P> {
         // exact distances for proxy-less metrics.
         let mut candidates: Vec<(FixedPoint, &TreeNode<P>)> = Vec::with_capacity(k + 1);
         if let Some(ref root) = self.root {
-            Self::search_knn(root, query, k, metric, &mut candidates);
+            Self::search_knn(root, query, k, metric, excluded, &mut candidates);
         }
 
         // Winners get exact distances (recomputed for proxy metrics — k
@@ -572,6 +602,76 @@ impl<P> MetricVpTree<P> {
         results
     }
 
+    /// Find every entry whose exact distance from `query` is `<= radius`,
+    /// sorted ascending by `(distance, unique_id)`.
+    ///
+    /// `score_upper_bound`: optional upper bound on `metric.proxy(query, p)`
+    /// guaranteed to hold whenever `metric.distance(query, p) <= radius`
+    /// (`None` disables pruning and verifies every node exactly; for exact
+    /// metrics without proxy, pass `Some(radius)`).
+    pub fn within_radius<M: Metric<P>>(
+        &self,
+        query: &P,
+        radius: FixedPoint,
+        score_upper_bound: Option<FixedPoint>,
+        metric: &M,
+    ) -> Vec<(String, FixedPoint)> {
+        if radius < FixedPoint::from_int(0) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(ref root) = self.root {
+            Self::search_radius(root, query, radius, score_upper_bound, metric, &mut out);
+        }
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    fn search_radius<M: Metric<P>>(
+        node: &TreeNode<P>,
+        query: &P,
+        radius: FixedPoint,
+        score_ub: Option<FixedPoint>,
+        metric: &M,
+        out: &mut Vec<(String, FixedPoint)>,
+    ) {
+        let s = Self::score(metric, query, &node.point);
+        let may_match = match score_ub {
+            Some(ub) => s <= ub,
+            None => true,
+        };
+        if may_match {
+            let d = if metric.has_proxy() {
+                metric.distance(query, &node.point)
+            } else {
+                s
+            };
+            if d <= radius {
+                out.push((node.unique_id.clone(), d));
+            }
+        }
+
+        let visit_left = match score_ub {
+            Some(ub) => !metric.prune_left(s, node.median, ub),
+            None => true,
+        };
+        let visit_right = match score_ub {
+            Some(ub) => !metric.prune_right(s, node.median, ub),
+            None => true,
+        };
+
+        if visit_left {
+            if let Some(ref left) = node.left {
+                Self::search_radius(left, query, radius, score_ub, metric, out);
+            }
+        }
+        if visit_right {
+            if let Some(ref right) = node.right {
+                Self::search_radius(right, query, radius, score_ub, metric, out);
+            }
+        }
+    }
+
     /// The k-th-best score, or `None` while fewer than k candidates are
     /// known (pruning is disabled until the ring is full).
     fn worst_score<P2>(candidates: &[(FixedPoint, P2)], k: usize) -> Option<FixedPoint> {
@@ -586,32 +686,36 @@ impl<P> MetricVpTree<P> {
         query: &P,
         k: usize,
         metric: &M,
+        excluded: Option<&std::collections::HashSet<&str>>,
         candidates: &mut Vec<(FixedPoint, &'a TreeNode<P>)>,
     ) {
         let s = Self::score(metric, query, &node.point);
 
         // Admit the vantage point under the (score, uid) total order —
-        // monotone in (distance, uid).
-        let full = candidates.len() == k;
-        let admit = !full || {
-            let worst = candidates.last().unwrap();
-            (s, node.unique_id.as_str()) < (worst.0, worst.1.unique_id.as_str())
-        };
-        if admit {
-            candidates.push((s, node));
-            candidates.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.unique_id.cmp(&b.1.unique_id))
-            });
-            if candidates.len() > k {
-                candidates.truncate(k);
+        // monotone in (distance, uid) — unless excluded by the delta overlay.
+        let is_excluded = excluded.is_some_and(|set| set.contains(node.unique_id.as_str()));
+        if !is_excluded {
+            let full = candidates.len() == k;
+            let admit = !full || {
+                let worst = candidates.last().unwrap();
+                (s, node.unique_id.as_str()) < (worst.0, worst.1.unique_id.as_str())
+            };
+            if admit {
+                candidates.push((s, node));
+                candidates.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.unique_id.cmp(&b.1.unique_id))
+                });
+                if candidates.len() > k {
+                    candidates.truncate(k);
+                }
             }
         }
 
         // Pruning decisions belong to the metric (each proves its own
         // bounds; see prune_left/prune_right docs). For proxy-less metrics
         // the defaults are the exact pre-proxy conditions, bit for bit.
-        // Pruning stays disabled until k candidates are known.
+        // Pruning stays disabled until k non-excluded candidates are known.
         let worst = Self::worst_score(candidates, k);
         let descend_left = |worst: Option<FixedPoint>| {
             worst.is_none_or(|w| !metric.prune_left(s, node.median, w))
@@ -626,25 +730,25 @@ impl<P> MetricVpTree<P> {
         if metric.left_first(s, node.median) {
             if let Some(ref left) = node.left {
                 if descend_left(worst) {
-                    Self::search_knn(left, query, k, metric, candidates);
+                    Self::search_knn(left, query, k, metric, excluded, candidates);
                 }
             }
             let worst = Self::worst_score(candidates, k);
             if let Some(ref right) = node.right {
                 if descend_right(worst) {
-                    Self::search_knn(right, query, k, metric, candidates);
+                    Self::search_knn(right, query, k, metric, excluded, candidates);
                 }
             }
         } else {
             if let Some(ref right) = node.right {
                 if descend_right(worst) {
-                    Self::search_knn(right, query, k, metric, candidates);
+                    Self::search_knn(right, query, k, metric, excluded, candidates);
                 }
             }
             let worst = Self::worst_score(candidates, k);
             if let Some(ref left) = node.left {
                 if descend_left(worst) {
-                    Self::search_knn(left, query, k, metric, candidates);
+                    Self::search_knn(left, query, k, metric, excluded, candidates);
                 }
             }
         }

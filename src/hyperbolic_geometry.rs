@@ -302,6 +302,119 @@ impl HyperbolicPoint {
         Self::new(m0).reflect_from_origin(self)
     }
 
+    /// Interpolate along the exact constant-speed hyperbolic geodesic from
+    /// `self` (`t = 0`) to `other` (`t = 1`) in any dimension.
+    ///
+    /// Uses Ungar's gyrovector isometry in pure Q64.64 fixed point:
+    /// 1. Reflect `other` to `self`'s origin frame: `q0 = (−self) ⊕ other`.
+    /// 2. Move radially to hyperbolic fraction `t`: `|p0| = tanh(t · atanh(|q0|))`.
+    /// 3. Reflect back: `γ(t) = self ⊕ p0`.
+    ///
+    /// Guarantees `γ(0) = self`, `γ(1) = other`, `γ(0.5) = hyperbolic_midpoint`,
+    /// and constant hyperbolic speed `d_H(self, γ(t)) = t · d_H(self, other)`
+    /// for `t ∈ [0, 1]`. Values of `t` outside `[0, 1]` are clamped to `[0, 1]`.
+    pub fn geodesic_point(&self, other: &Self, t: FixedPoint) -> Self {
+        let dimension = self.dimension();
+        assert_eq!(dimension, other.dimension(), "Points must have the same dimension");
+
+        let zero = FixedPoint::from_int(0);
+        let one = FixedPoint::from_int(1);
+        if t <= zero {
+            return self.clone();
+        }
+        if t >= one {
+            return other.clone();
+        }
+
+        // Fast path: self at origin → geodesic is a Euclidean ray along `other`.
+        if self.euclidean_norm() < constants::small_epsilon() {
+            let r = other.euclidean_norm();
+            if r < constants::small_epsilon() {
+                return Self::origin(dimension);
+            }
+            let target_norm = (t * constants::safe_atanh(r)).tanh();
+            let scale = target_norm / r;
+            let mut coords = FixedVector::new(dimension);
+            for i in 0..dimension {
+                coords[i] = other.coords[i] * scale;
+            }
+            return Self::new(coords);
+        }
+
+        // Fast path: other at origin → geodesic is a Euclidean ray along `self`
+        // moving inward by remaining fraction `(1 - t)`.
+        if other.euclidean_norm() < constants::small_epsilon() {
+            let r = self.euclidean_norm();
+            if r < constants::small_epsilon() {
+                return Self::origin(dimension);
+            }
+            let target_norm = ((one - t) * constants::safe_atanh(r)).tanh();
+            let scale = target_norm / r;
+            let mut coords = FixedVector::new(dimension);
+            for i in 0..dimension {
+                coords[i] = self.coords[i] * scale;
+            }
+            return Self::new(coords);
+        }
+
+        let q0 = other.reflect_to_origin(self);
+        let r = q0.euclidean_norm();
+        if r < constants::small_epsilon() {
+            return self.clone();
+        }
+        let target_norm = (t * constants::safe_atanh(r)).tanh();
+        let scale = target_norm / r;
+        let mut p0 = FixedVector::new(dimension);
+        for i in 0..dimension {
+            p0[i] = q0.coords[i] * scale;
+        }
+        Self::new(p0).reflect_from_origin(self)
+    }
+
+    /// Sample `steps + 1` equally-spaced points (in hyperbolic arc length) along
+    /// the exact geodesic from `self` (`i = 0`) to `other` (`i = steps`).
+    ///
+    /// Computes the gyro-translation `q0 = (−self) ⊕ other` and `atanh(|q0|)`
+    /// once and reuses them for every intermediate step. When `steps == 0`,
+    /// returns `[self.clone()]`.
+    pub fn geodesic_path(&self, other: &Self, steps: usize) -> Vec<Self> {
+        let dimension = self.dimension();
+        assert_eq!(dimension, other.dimension(), "Points must have the same dimension");
+
+        if steps == 0 {
+            return vec![self.clone()];
+        }
+
+        let mut out = Vec::with_capacity(steps + 1);
+        out.push(self.clone());
+
+        if steps > 1 {
+            let q0 = other.reflect_to_origin(self);
+            let r = q0.euclidean_norm();
+            if r < constants::small_epsilon() {
+                for _ in 1..steps {
+                    out.push(self.clone());
+                }
+            } else {
+                let half_d = constants::safe_atanh(r);
+                let steps_fp = FixedPoint::from_int(steps as i32);
+                for i in 1..steps {
+                    let t = FixedPoint::from_int(i as i32) / steps_fp;
+                    let target_norm = (t * half_d).tanh();
+                    let scale = target_norm / r;
+                    let mut p0 = FixedVector::new(dimension);
+                    for d in 0..dimension {
+                        p0[d] = q0.coords[d] * scale;
+                    }
+                    out.push(Self::new(p0).reflect_from_origin(self));
+                }
+            }
+        }
+
+        out.push(other.clone());
+        out
+    }
+
     /// Create a point at a specified distance and direction from this point.
     ///
     /// The direction is specified as a Euclidean vector that gets normalized.

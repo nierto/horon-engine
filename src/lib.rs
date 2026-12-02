@@ -64,6 +64,7 @@ pub mod storage;
 pub mod constants;
 pub mod concurrency;
 pub mod klein;
+pub mod placement;
 pub mod store;
 
 // Re-export key types
@@ -74,7 +75,8 @@ pub use hyperbolic_geometry::{PoincareDisk, HyperbolicPoint, distance_to_ratio};
 pub use tensor_network::{HyperbolicTensorNetwork, CompressedNode, NodeMetadata};
 pub use storage::{HTTStorage, NodeInfo};
 pub use klein::{KleinPoint, poincare_to_klein, klein_to_poincare, power_distance};
-pub use store::{Store, StoreConfig, StoreError, QueryAdapter, QueryResult, SemanticOutlier};
+pub use placement::{PlacementContext, PlacementProvider};
+pub use store::{QueryAdapter, QueryResult, SemanticOutlier, Store, StoreConfig, StoreError};
 pub use semantic_disk::SemanticDisk;
 
 /// Version information

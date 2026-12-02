@@ -10,16 +10,24 @@ use std::collections::HashMap;
 use std::collections::BinaryHeap;
 use std::fmt::{self, Debug, Formatter};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use dashmap::DashMap;
 use g_math::fixed_point::{Q64_64 as FixedPoint, FixedVector};
 use super::hyperbolic_geometry::{PoincareDisk, HyperbolicPoint};
 use super::hash_table::GeometricSignature;
 use crate::constants;
 use crate::cell_index::CellIndex;
-use crate::metric_tree::EuclideanMetric;
+use crate::metric_tree::{CachedNormPoint, HyperbolicMetric, MetricVpTree};
+use crate::placement::{PlacementContext, PlacementProvider};
 use crate::semantic_index::SemanticIndexCache;
+
+/// Returns `true` when `point` has any non-zero coordinate past the 2D Sarkar
+/// plane (`coords[2..] != 0`).
+#[inline]
+fn is_non_planar(point: &HyperbolicPoint) -> bool {
+    point.coords().iter().skip(2).any(|c| c.raw() != 0)
+}
 
 /// Monotonic generator of per-network identities so external caches (like
 /// [`crate::SemanticDisk`]) cannot alias across distinct `Store` instances that
@@ -234,11 +242,32 @@ pub struct HyperbolicTensorNetwork {
     /// Lazy per-slice VP-tree cache for semantic KNN, invalidated by a
     /// semantic-epoch counter (see `docs/SEMANTIC_INDEX.md`)
     semantic_index: SemanticIndexCache,
+    /// Optional custom placement hook (G29); `None` = classic Sarkar placement.
+    placement_provider: Option<Arc<dyn PlacementProvider>>,
+    /// Number of currently embedded points with non-zero coordinates beyond the
+    /// 2D Sarkar plane (`coords[2..] != 0`). When > 0, spatial queries route
+    /// automatically to the full-dimensional hyperbolic VP-tree.
+    non_planar_count: AtomicUsize,
+    /// Monotone counter incremented on any spatial insert, move, or removal.
+    spatial_epoch: AtomicU64,
+    /// Lazy full-dimensional hyperbolic VP-tree used automatically whenever
+    /// `non_planar_count > 0`.
+    vp_index: RwLock<Option<(u64, Arc<MetricVpTree<CachedNormPoint>>)>>,
 }
 
 impl HyperbolicTensorNetwork {
     /// Create a new hyperbolic tensor network with the given Sarkar scale factor τ.
     pub fn new(dimension: usize, tau: FixedPoint) -> Self {
+        Self::with_placement_provider(dimension, tau, None)
+    }
+
+    /// Create a new hyperbolic tensor network with an optional pluggable
+    /// [`PlacementProvider`] (G29).
+    pub fn with_placement_provider(
+        dimension: usize,
+        tau: FixedPoint,
+        placement_provider: Option<Arc<dyn PlacementProvider>>,
+    ) -> Self {
         Self {
             store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             poincare_disk: PoincareDisk::new(dimension),
@@ -250,7 +279,18 @@ impl HyperbolicTensorNetwork {
             child_counts: DashMap::new(),
             max_degree: constants::max_degree_for_tau(tau),
             semantic_index: SemanticIndexCache::new(),
+            placement_provider,
+            non_planar_count: AtomicUsize::new(0),
+            spatial_epoch: AtomicU64::new(0),
+            vp_index: RwLock::new(None),
         }
+    }
+
+    /// Returns `true` when at least one embedded node occupies `d > 2`
+    /// non-planar coordinates and spatial queries are routed through the
+    /// full-dimensional hyperbolic VP-tree rather than the planar `CellIndex`.
+    pub fn uses_non_planar_index(&self) -> bool {
+        self.non_planar_count.load(Ordering::Acquire) > 0
     }
 
     /// Unique per-instance identifier for external caches (such as `SemanticDisk`).
@@ -291,9 +331,9 @@ impl HyperbolicTensorNetwork {
                 parent_node.add_child(GeometricSignature::stub(&unique_id));
             }
         }
-        // Fresh nodes carry no semantic coords, but bump anyway: free
-        // insurance against future insert-with-coords paths.
-        self.semantic_index.bump();
+        // Fresh data-only nodes carry no semantic coords; bump epoch without
+        // invalidating cached semantic VP-trees (delta overlay stays covered).
+        self.semantic_index.bump_noop();
         unique_id
     }
 
@@ -307,7 +347,7 @@ impl HyperbolicTensorNetwork {
                     value: Vec<u8>,
                     parent_signature: Option<&GeometricSignature>,
                     level: u32) -> Option<GeometricSignature> {
-        self.add_node_inner(metadata, value, parent_signature, level, None, Vec::new(), Vec::new(), None)
+        self.add_node_inner(metadata, value, parent_signature, level, None, Vec::new(), Vec::new(), None, None)
     }
 
     /// Add a node with an explicit child_index for deterministic Sarkar reconstruction.
@@ -320,7 +360,29 @@ impl HyperbolicTensorNetwork {
                     parent_signature: Option<&GeometricSignature>,
                     level: u32,
                     child_index: u32) -> Option<GeometricSignature> {
-        self.add_node_inner(metadata, value, parent_signature, level, Some(child_index), Vec::new(), Vec::new(), None)
+        self.add_node_inner(metadata, value, parent_signature, level, Some(child_index), Vec::new(), Vec::new(), None, None)
+    }
+
+    /// Add a node at an explicit Poincaré-ball position (G29).
+    pub fn add_node_with_position(
+        &self,
+        metadata: NodeMetadata,
+        value: Vec<u8>,
+        parent_signature: Option<&GeometricSignature>,
+        level: u32,
+        point: HyperbolicPoint,
+    ) -> Option<GeometricSignature> {
+        self.add_node_inner(
+            metadata,
+            value,
+            parent_signature,
+            level,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(point),
+        )
     }
 
     /// Upgrade a data-only node to a full embedded node, preserving its
@@ -346,6 +408,35 @@ impl HyperbolicTensorNetwork {
             existing_children,
             semantic_coords,
             Some(old_uid),
+            None,
+        )
+    }
+
+    /// Reposition an existing node (embedded or data-only) to an explicit
+    /// Poincaré-ball point, preserving its children, value, metadata,
+    /// `child_counts`, and semantic coordinates (G29).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_node_repositioned(
+        &self,
+        metadata: NodeMetadata,
+        value: Vec<u8>,
+        parent_signature: Option<&GeometricSignature>,
+        level: u32,
+        existing_children: Vec<GeometricSignature>,
+        semantic_coords: Vec<u8>,
+        old_uid: &str,
+        point: HyperbolicPoint,
+    ) -> Option<GeometricSignature> {
+        self.add_node_inner(
+            metadata,
+            value,
+            parent_signature,
+            level,
+            None,
+            existing_children,
+            semantic_coords,
+            Some(old_uid),
+            Some(point),
         )
     }
 
@@ -358,7 +449,8 @@ impl HyperbolicTensorNetwork {
                     child_index_hint: Option<u32>,
                     existing_children: Vec<GeometricSignature>,
                     semantic_coords: Vec<u8>,
-                    replacing_uid: Option<&str>) -> Option<GeometricSignature> {
+                    replacing_uid: Option<&str>,
+                    explicit_point: Option<HyperbolicPoint>) -> Option<GeometricSignature> {
         // Q64.64 precision supports depth ≈ 44/τ before sibling separation
         // degrades near the disk boundary. Warn as inserts approach the
         // budget rather than silently losing angular precision.
@@ -392,66 +484,131 @@ impl HyperbolicTensorNetwork {
         // probe forward for the next free slot instead. A file whose slots do
         // not collide is unaffected: the first probe succeeds, placement is
         // unchanged, and on-disk geometry stays bit-identical.
-        const MAX_PROBE: u32 = 1024;
-        let mut probe = child_index_hint;
+        // Optional custom placement (explicit caller point OR configured
+        // `PlacementProvider` hook). When `None`, fall through to classic
+        // planar Sarkar placement with zero trait-dispatch overhead.
+        let custom_point: Option<HyperbolicPoint> = match explicit_point {
+            Some(pt) => Some(pt),
+            None => self.placement_provider.as_ref().and_then(|provider| {
+                let parent_pos = parent_signature
+                    .and_then(|ps| self.point_map.get(ps.id()).map(|r| r.value().clone()));
+                let child_idx = child_index_hint.unwrap_or_else(|| {
+                    parent_signature
+                        .and_then(|ps| self.child_counts.get(ps.id()).map(|r| *r.value()))
+                        .unwrap_or(0)
+                });
+                let ctx = PlacementContext {
+                    key: &metadata.key,
+                    level,
+                    parent_position: parent_pos.as_ref(),
+                    child_index: child_idx,
+                    dimension: self.poincare_disk.dimension(),
+                    tau: self.tau,
+                };
+                provider.place(&ctx)
+            }),
+        };
+
+        let dim = self.poincare_disk.dimension();
         let mut resolved = None;
 
-        for _ in 0..MAX_PROBE {
-            let (point, child_index) = match parent_signature {
-                Some(parent_sig) => self.compute_child_placement(parent_sig, probe),
-                None => (self.poincare_disk.origin(), 0),
-            };
-
-            // Refuse placement past the radius where the distance kernel
-            // stops being faithful. Beyond it queries do not get slower, they
-            // get wrong — every node saturates to the same distance and
-            // ranking becomes arbitrary — so this is an error, not a warning.
-            // One subtraction and a compare; see `constants::max_safe_radius`.
+        if let Some(point) = custom_point {
+            if point.dimension() != dim {
+                log::error!(
+                    "custom placement for '{}' has dimension {}, expected {}",
+                    metadata.key,
+                    point.dimension(),
+                    dim
+                );
+                return None;
+            }
             if crate::constants::min_safe_disk_gap()
                 > FixedPoint::from_int(1) - point.coords().length_squared()
             {
                 log::error!(
-                    "refusing to place '{}' at level {}: hyperbolic radius exceeds {} \
-                     (max_safe_radius), where the Q64.64 distance kernel saturates. \
-                     Depth limit is floor(max_safe_radius / tau) = {} at tau = {}.",
-                    metadata.key,
-                    level,
-                    crate::constants::max_safe_radius().to_f64(),
-                    crate::constants::floor_to_u32_saturating(crate::constants::max_safe_radius() / self.tau),
-                    self.tau.to_f64(),
+                    "refusing custom placement for '{}': hyperbolic radius exceeds max_safe_radius",
+                    metadata.key
                 );
                 return None;
             }
-
-            let signature =
-                GeometricSignature::embedded(&point, self.poincare_disk.dimension(), level);
-            let unique_id = signature.unique_id();
-
-            // Re-inserting the same key is an update, not a collision.
+            let child_index = child_index_hint.unwrap_or_else(|| {
+                parent_signature
+                    .and_then(|ps| self.child_counts.get(ps.id()).map(|r| *r.value()))
+                    .unwrap_or(0)
+            });
+            let mut signature = GeometricSignature::embedded(&point, dim, level);
+            let mut unique_id = signature.unique_id();
             let taken_by_other = self
                 .nodes
                 .get(&unique_id)
                 .map(|existing| existing.metadata().key != metadata.key)
                 .unwrap_or(false);
-
-            if !taken_by_other {
-                resolved = Some((point, child_index, signature, unique_id));
-                break;
+            if taken_by_other {
+                signature =
+                    GeometricSignature::embedded_disambiguated(&point, dim, level, &metadata.key);
+                unique_id = signature.unique_id();
             }
+            resolved = Some((point, child_index, signature, unique_id));
+        } else {
+            const MAX_PROBE: u32 = 1024;
+            let mut probe = child_index_hint;
 
-            // The root has exactly one slot (the origin); there is nothing to
-            // probe, and a genuine clash there is a real error.
-            if parent_signature.is_none() {
-                break;
+            for _ in 0..MAX_PROBE {
+                let (point, child_index) = match parent_signature {
+                    Some(parent_sig) => self.compute_child_placement(parent_sig, probe),
+                    None => (self.poincare_disk.origin(), 0),
+                };
+
+                // Refuse placement past the radius where the distance kernel
+                // stops being faithful. Beyond it queries do not get slower, they
+                // get wrong — every node saturates to the same distance and
+                // ranking becomes arbitrary — so this is an error, not a warning.
+                // One subtraction and a compare; see `constants::max_safe_radius`.
+                if crate::constants::min_safe_disk_gap()
+                    > FixedPoint::from_int(1) - point.coords().length_squared()
+                {
+                    log::error!(
+                        "refusing to place '{}' at level {}: hyperbolic radius exceeds {} \
+                         (max_safe_radius), where the Q64.64 distance kernel saturates. \
+                         Depth limit is floor(max_safe_radius / tau) = {} at tau = {}.",
+                        metadata.key,
+                        level,
+                        crate::constants::max_safe_radius().to_f64(),
+                        crate::constants::floor_to_u32_saturating(crate::constants::max_safe_radius() / self.tau),
+                        self.tau.to_f64(),
+                    );
+                    return None;
+                }
+
+                let signature = GeometricSignature::embedded(&point, dim, level);
+                let unique_id = signature.unique_id();
+
+                // Re-inserting the same key is an update, not a collision.
+                let taken_by_other = self
+                    .nodes
+                    .get(&unique_id)
+                    .map(|existing| existing.metadata().key != metadata.key)
+                    .unwrap_or(false);
+
+                if !taken_by_other {
+                    resolved = Some((point, child_index, signature, unique_id));
+                    break;
+                }
+
+                // The root has exactly one slot (the origin); there is nothing to
+                // probe, and a genuine clash there is a real error.
+                if parent_signature.is_none() {
+                    break;
+                }
+                probe = Some(child_index.saturating_add(1));
             }
-            probe = Some(child_index.saturating_add(1));
         }
 
         let Some((point, child_index, signature, unique_id)) = resolved else {
             log::error!(
-                "could not place '{}': no free sibling slot within {} probes — \
+                "could not place '{}': no free sibling slot — \
                  precision budget exceeded (depth/fan-out); insert refused",
-                metadata.key, MAX_PROBE
+                metadata.key
             );
             return None;
         };
@@ -476,21 +633,49 @@ impl HyperbolicTensorNetwork {
         if !existing_children.is_empty() {
             node.children = existing_children;
         }
-        if !semantic_coords.is_empty() {
+        let key_for_index = node.metadata().key.clone();
+        let coords_for_index = if !semantic_coords.is_empty() {
+            let cloned = semantic_coords.clone();
             node.set_semantic_coords(semantic_coords);
-        }
+            Some(cloned)
+        } else {
+            None
+        };
         self.nodes.insert(unique_id.clone(), node);
-        // Fresh nodes carry no semantic coords, but bump anyway: free
-        // insurance against future insert-with-coords paths.
-        self.semantic_index.bump();
+        if let Some(coords) = coords_for_index {
+            self.semantic_index.record_upsert(key_for_index, coords);
+        } else {
+            self.semantic_index.bump_noop();
+        }
 
-        self.point_map.insert(unique_id.clone(), point.clone());
+        let old_pt = self.point_map.insert(unique_id.clone(), point.clone());
+        let was_np = old_pt.as_ref().is_some_and(is_non_planar);
+        let now_np = is_non_planar(&point);
+        match (was_np, now_np) {
+            (false, true) => {
+                self.non_planar_count.fetch_add(1, Ordering::AcqRel);
+            }
+            (true, false) => {
+                self.non_planar_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            _ => {}
+        }
 
         self.cell_index.insert(&unique_id, &point);
+        self.spatial_epoch.fetch_add(1, Ordering::Release);
+
+        // Preserve sibling counter if repositioning an existing parent node.
+        if let Some(old_uid) = replacing_uid {
+            if old_uid != unique_id {
+                if let Some(cnt) = self.child_counts.get(old_uid).map(|r| *r.value()) {
+                    self.child_counts.insert(unique_id.clone(), cnt);
+                }
+            }
+        }
 
         if parent_signature.is_none() {
             let mut root = self.root_signature.lock().unwrap_or_else(|e| e.into_inner());
-            if root.is_none() {
+            if root.is_none() || replacing_uid.is_some() {
                 *root = Some(signature.clone());
             }
         }
@@ -694,12 +879,14 @@ impl HyperbolicTensorNetwork {
     /// Set semantic coordinates on a node by its unique_id.
     pub fn set_node_semantic(&self, unique_id: &str, coords: Vec<u8>) -> bool {
         if let Some(mut node) = self.nodes.get_mut(unique_id) {
+            let key = node.metadata().key.clone();
+            let coords_for_index = coords.clone();
             node.set_semantic_coords(coords);
             node.metadata_mut().touch();
-            drop(node); // release the shard before the epoch bump
-            // Mutation first, then bump: a builder that pre-read the old
-            // epoch tags its tree stale (see semantic_index.rs).
-            self.semantic_index.bump();
+            drop(node); // release the shard before recording the delta
+            // Mutation first, then delta record + epoch bump: a concurrent
+            // builder that pre-read the old epoch overlays this update cleanly.
+            self.semantic_index.record_upsert(key, coords_for_index);
             true
         } else {
             false
@@ -793,8 +980,17 @@ impl HyperbolicTensorNetwork {
     /// embedded nodes: those need [`Self::unregister_node_with_parent`].
     pub fn remove_detached_node(&self, unique_id: &str) {
         self.nodes.remove(unique_id);
-        // The candidate set changed shape (old id gone): invalidate the semantic index.
-        self.semantic_index.bump();
+        self.child_counts.remove(unique_id);
+        self.cell_index.remove(unique_id);
+        if let Some((_, old_pt)) = self.point_map.remove(unique_id) {
+            if is_non_planar(&old_pt) {
+                self.non_planar_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            self.spatial_epoch.fetch_add(1, Ordering::Release);
+        }
+        // The replacement embedded node for the same key is already live with
+        // identical semantic coordinates, so logical semantic state is unchanged.
+        self.semantic_index.bump_noop();
     }
 
     /// Unregister a node from the spatial index (for deletion).
@@ -812,14 +1008,26 @@ impl HyperbolicTensorNetwork {
         self.child_counts.remove(unique_id);
 
         self.cell_index.remove(unique_id);
-        self.point_map.remove(unique_id);
+        if let Some((_, old_pt)) = self.point_map.remove(unique_id) {
+            if is_non_planar(&old_pt) {
+                self.non_planar_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            self.spatial_epoch.fetch_add(1, Ordering::Release);
+        }
 
         // Remove the node itself — a ghost entry would keep serving stale
         // semantic coordinates to nearest_semantic and permanently fail
         // validate()'s nodes↔point_map invariant.
-        self.nodes.remove(unique_id);
-        // Deletion changes the semantic candidate set: invalidate the semantic index.
-        self.semantic_index.bump();
+        let removed_key = self
+            .nodes
+            .remove(unique_id)
+            .map(|(_, node)| node.metadata().key.clone());
+        // Deletion changes the semantic candidate set: record tombstone in delta overlay.
+        if let Some(key) = removed_key {
+            self.semantic_index.record_remove(key);
+        } else {
+            self.semantic_index.bump_noop();
+        }
 
         // Drop the deleted node from its parent's child list.
         if let Some(pid) = parent_uid {
@@ -832,6 +1040,56 @@ impl HyperbolicTensorNetwork {
         let mut root = self.root_signature.lock().unwrap_or_else(|e| e.into_inner());
         if root.as_ref().map(|s| s.id()) == Some(unique_id) {
             *root = None;
+        }
+    }
+
+    /// Retrieve or lazily build the full-dimensional hyperbolic VP-tree used
+    /// when non-planar (`d > 2`) embeddings are present (G29).
+    fn get_or_build_vp_index(&self) -> Arc<MetricVpTree<CachedNormPoint>> {
+        let cur_epoch = self.spatial_epoch.load(Ordering::Acquire);
+        {
+            let guard = self.vp_index.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((ep, tree)) = guard.as_ref() {
+                if *ep == cur_epoch {
+                    return Arc::clone(tree);
+                }
+            }
+        }
+
+        let build_epoch = self.spatial_epoch.load(Ordering::Acquire);
+        let mut entries: Vec<(String, CachedNormPoint)> = self
+            .point_map
+            .iter()
+            .map(|r| (r.key().clone(), CachedNormPoint::new(r.value().clone())))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let tree = Arc::new(MetricVpTree::build(entries, &HyperbolicMetric));
+
+        let mut guard = self.vp_index.write().unwrap_or_else(|e| e.into_inner());
+        let latest = self.spatial_epoch.load(Ordering::Acquire);
+        if latest == build_epoch {
+            *guard = Some((build_epoch, Arc::clone(&tree)));
+        }
+        tree
+    }
+
+    /// Conservative squared-Möbius-ratio upper bound corresponding to an exact
+    /// hyperbolic radius `radius`, for sound triangle-inequality range pruning.
+    fn hyperbolic_radius_score_ub(radius: FixedPoint) -> Option<FixedPoint> {
+        if radius < FixedPoint::from_int(0) {
+            return Some(FixedPoint::from_int(0));
+        }
+        if radius >= constants::max_safe_radius() {
+            return None; // disable pruning near boundary saturation
+        }
+        let half = FixedPoint::from_raw(1i128 << 63);
+        let slack = FixedPoint::from_raw(1i128 << 40); // ~1e-7 rounding margin
+        let r_ub = (radius * half).tanh() + slack;
+        let one = FixedPoint::from_int(1);
+        if r_ub >= one {
+            None
+        } else {
+            Some(r_ub * r_ub)
         }
     }
 
@@ -849,7 +1107,7 @@ impl HyperbolicTensorNetwork {
         // Subtree radius: 3·τ — covers descendants within 3 levels of the Sarkar cone
         let subtree_radius = FixedPoint::from_int(3) * self.tau;
 
-        self.cell_index.within_radius(&point, subtree_radius)
+        self.nodes_in_radius(&point, subtree_radius)
             .into_iter()
             .filter(|(uid, _)| uid != unique_id)
             .collect()
@@ -857,29 +1115,37 @@ impl HyperbolicTensorNetwork {
 
     /// The nearest stored node to an arbitrary point, exactly.
     ///
-    /// Delegates to the cell index: the cell is computed from the query's
-    /// coordinates, and the ring expands until a proven lower bound says
-    /// nothing closer remains. No candidate cap, no window, no count-based
-    /// stopping rule.
-    ///
-    /// **Complexity**: O(1) cell lookup plus a bounded ring. Measured on
-    /// 5 461 nodes: 1.7 cells and ~27 points scanned per k=1 query, against
-    /// 7 563 µs for the bucket layer this replaced.
+    /// Routes to the planar [`CellIndex`] for standard Sarkar trees and
+    /// automatically switches to a full-dimensional hyperbolic [`MetricVpTree`]
+    /// whenever any non-planar (`d > 2`) node is present (G29).
     pub fn nearest_neighbor_point(&self, query_poincare: &HyperbolicPoint) -> Option<(String, FixedPoint)> {
-        self.cell_index.knn(query_poincare, 1).into_iter().next()
+        self.nearest_neighbor_point_k(query_poincare, 1).into_iter().next()
     }
 
     /// The k nearest stored nodes to an arbitrary point, ascending by
     /// `(distance, unique_id)`.
     pub fn nearest_neighbor_point_k(&self, query_poincare: &HyperbolicPoint, k: usize) -> Vec<(String, FixedPoint)> {
-        self.cell_index.knn(query_poincare, k)
+        if self.uses_non_planar_index() {
+            let tree = self.get_or_build_vp_index();
+            let q = CachedNormPoint::new(query_poincare.clone());
+            tree.knn(&q, k, &HyperbolicMetric)
+        } else {
+            self.cell_index.knn(query_poincare, k)
+        }
     }
 
     /// Every stored node within `radius` of `centre`, ascending by
     /// `(distance, unique_id)`. Same expansion as `nearest_neighbor_point_k`
     /// with a fixed threshold instead of a moving k-th distance.
     pub fn nodes_in_radius(&self, centre: &HyperbolicPoint, radius: FixedPoint) -> Vec<(String, FixedPoint)> {
-        self.cell_index.within_radius(centre, radius)
+        if self.uses_non_planar_index() {
+            let tree = self.get_or_build_vp_index();
+            let q = CachedNormPoint::new(centre.clone());
+            let ub = Self::hyperbolic_radius_score_ub(radius);
+            tree.within_radius(&q, radius, ub, &HyperbolicMetric)
+        } else {
+            self.cell_index.within_radius(centre, radius)
+        }
     }
 
 
@@ -974,7 +1240,38 @@ impl HyperbolicTensorNetwork {
         }
 
         let query = Self::decode_semantic_slice(query_coords, dim_range);
-        let index = self.semantic_index.get_or_build(dim_range, || {
+        self.semantic_index.query_or_build(
+            dim_range,
+            &query,
+            k,
+            || {
+                self.nodes
+                    .iter()
+                    .filter(|entry| !entry.value().semantic_coords().is_empty())
+                    .map(|entry| {
+                        (
+                            entry.value().metadata().key.clone(),
+                            Self::decode_semantic_slice(entry.value().semantic_coords(), dim_range),
+                        )
+                    })
+                    .collect()
+            },
+            Self::decode_semantic_slice,
+        )
+    }
+
+    /// Total full semantic VP-tree builds performed (diagnostic / test visibility).
+    pub fn semantic_index_build_count(&self) -> u64 {
+        self.semantic_index.build_count()
+    }
+
+    /// Warm the semantic VP-tree for `dim_range` if the store is at or above
+    /// [`constants::SEMANTIC_INDEX_MIN_NODES`]. Returns `true` if a build ran.
+    pub fn warm_semantic_slice(&self, dim_range: &Range<usize>) -> bool {
+        if self.nodes.len() < constants::SEMANTIC_INDEX_MIN_NODES {
+            return false;
+        }
+        self.semantic_index.warm_slice(dim_range, || {
             self.nodes
                 .iter()
                 .filter(|entry| !entry.value().semantic_coords().is_empty())
@@ -985,8 +1282,7 @@ impl HyperbolicTensorNetwork {
                     )
                 })
                 .collect()
-        });
-        index.tree.knn(&query, k, &EuclideanMetric)
+        })
     }
 
     /// Reference brute-force path for [`Self::nearest_semantic`]:

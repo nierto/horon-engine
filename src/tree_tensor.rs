@@ -117,7 +117,7 @@ impl PathOperations for DefaultPathOps {
 }
 
 /// Configuration for the Hyperbolic Tree Tensor.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HTTConfig {
     /// Dimension of the hyperbolic space
     dimension: usize,
@@ -127,6 +127,20 @@ pub struct HTTConfig {
     cache_size: usize,
     /// Sarkar embedding scale factor τ: parent-child hyperbolic distance
     tau: g_math::fixed_point::Q64_64,
+    /// Optional pluggable placement hook (G29); `None` = classic Sarkar placement.
+    placement_provider: Option<Arc<dyn crate::placement::PlacementProvider>>,
+}
+
+impl std::fmt::Debug for HTTConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HTTConfig")
+            .field("dimension", &self.dimension)
+            .field("max_memory_nodes", &self.max_memory_nodes)
+            .field("cache_size", &self.cache_size)
+            .field("tau", &self.tau)
+            .field("has_placement_provider", &self.placement_provider.is_some())
+            .finish()
+    }
 }
 
 impl HTTConfig {
@@ -137,6 +151,7 @@ impl HTTConfig {
             max_memory_nodes,
             cache_size,
             tau: crate::constants::default_tau(),
+            placement_provider: None,
         }
     }
 
@@ -147,12 +162,22 @@ impl HTTConfig {
             max_memory_nodes: 1000,
             cache_size: 100,
             tau: crate::constants::default_tau(),
+            placement_provider: None,
         }
     }
 
     /// Set the Sarkar embedding scale factor τ.
     pub fn with_tau(mut self, tau: g_math::fixed_point::Q64_64) -> Self {
         self.tau = tau;
+        self
+    }
+
+    /// Attach a custom [`crate::placement::PlacementProvider`] (G29).
+    pub fn with_placement_provider(
+        mut self,
+        provider: Arc<dyn crate::placement::PlacementProvider>,
+    ) -> Self {
+        self.placement_provider = Some(provider);
         self
     }
 
@@ -209,7 +234,11 @@ pub struct HyperbolicTreeTensor {
 impl HyperbolicTreeTensor {
     /// Create a new Hyperbolic Tree Tensor.
     pub fn new(config: HTTConfig) -> Self {
-        let tensor_network = HyperbolicTensorNetwork::new(config.dimension(), config.tau());
+        let tensor_network = HyperbolicTensorNetwork::with_placement_provider(
+            config.dimension(),
+            config.tau(),
+            config.placement_provider.clone(),
+        );
 
         Self {
             tensor_network,
@@ -307,6 +336,152 @@ impl HyperbolicTreeTensor {
     /// so the child is never placed relative to the origin.
     pub fn insert(&self, path: &str, value: Vec<u8>, content_type: Option<String>) -> IntegrationResult<()> {
         self.insert_embedded_inner(path, value, content_type, None)
+    }
+
+    /// Insert a node at an explicit Poincaré-ball point (G29).
+    pub fn insert_with_position(
+        &self,
+        path: &str,
+        value: Vec<u8>,
+        content_type: Option<String>,
+        point: crate::hyperbolic_geometry::HyperbolicPoint,
+    ) -> IntegrationResult<()> {
+        if self.path_map.contains_key(path) {
+            return Err(IntegrationError::AlreadyExists(format!(
+                "Node at path {} already exists",
+                path
+            )));
+        }
+
+        let parent_path = self.path_ops.parent_path(path);
+        if let Some(p) = &parent_path {
+            if p.as_str() != path {
+                let is_stub = self
+                    .path_map
+                    .get(p.as_str())
+                    .is_some_and(|r| r.value().is_stub());
+                if is_stub {
+                    self.embed_existing(p)?;
+                }
+            }
+        }
+
+        let _stripe_guard = parent_path.as_deref().map(|p| self.parent_locks.lock(p));
+        if self.path_map.contains_key(path) {
+            return Err(IntegrationError::AlreadyExists(format!(
+                "Node at path {} already exists",
+                path
+            )));
+        }
+
+        let parent_signature = self.resolve_parent(path, &parent_path)?;
+        let level = self.path_depth(path);
+        let metadata = NodeMetadata::new(path.to_string(), content_type);
+
+        let signature = self
+            .tensor_network
+            .add_node_with_position(metadata, value, parent_signature.as_ref(), level, point)
+            .ok_or_else(|| {
+                IntegrationError::ValidationFailed(format!(
+                    "rejected custom position for '{}' (wrong dimension or outside max_safe_radius)",
+                    path
+                ))
+            })?;
+
+        let unique_id = signature.unique_id();
+        self.path_map.insert(path.to_string(), signature);
+        self.id_to_path.insert(unique_id, path.to_string());
+        Ok(())
+    }
+
+    /// Move an existing node (embedded or data-only) to an explicit
+    /// Poincaré-ball point, preserving its payload, metadata, children, and
+    /// semantic coordinates (G29).
+    pub fn set_position(
+        &self,
+        path: &str,
+        point: crate::hyperbolic_geometry::HyperbolicPoint,
+    ) -> IntegrationResult<()> {
+        if !self.path_map.contains_key(path) {
+            return Err(IntegrationError::NotFound(format!(
+                "Node at path {} not found",
+                path
+            )));
+        }
+
+        let parent_path = self.path_ops.parent_path(path);
+        if let Some(p) = &parent_path {
+            if p.as_str() != path {
+                let is_stub = self
+                    .path_map
+                    .get(p.as_str())
+                    .is_some_and(|r| r.value().is_stub());
+                if is_stub {
+                    self.embed_existing(p)?;
+                }
+            }
+        }
+
+        let _locks = match parent_path.as_deref() {
+            Some(p) if p != path => self.parent_locks.lock_two(path, p),
+            _ => self.parent_locks.lock_two(path, path),
+        };
+
+        let old_sig = match self.path_map.get(path) {
+            Some(r) => r.value().clone(),
+            None => {
+                return Err(IntegrationError::NotFound(format!(
+                    "Node at path {} not found",
+                    path
+                )));
+            }
+        };
+        let old_uid = old_sig.unique_id();
+        let parent_signature = self.resolve_parent(path, &parent_path)?;
+
+        let node = self
+            .tensor_network
+            .get_node_by_signature(&old_sig)
+            .ok_or_else(|| {
+                IntegrationError::OperationFailed(format!(
+                    "node '{}' missing from the node map",
+                    path
+                ))
+            })?;
+        let metadata = node.metadata().clone();
+        let value = node.value().to_vec();
+        let coords = node.semantic_coords().to_vec();
+        let children = node.children().to_vec();
+
+        let level = self.path_depth(path);
+        let signature = self
+            .tensor_network
+            .add_node_repositioned(
+                metadata,
+                value,
+                parent_signature.as_ref(),
+                level,
+                children,
+                coords,
+                &old_uid,
+                point,
+            )
+            .ok_or_else(|| {
+                IntegrationError::ValidationFailed(format!(
+                    "rejected custom position for '{}' (wrong dimension or outside max_safe_radius)",
+                    path
+                ))
+            })?;
+        let new_uid = signature.unique_id();
+
+        self.path_map.insert(path.to_string(), signature);
+        self.id_to_path.insert(new_uid.clone(), path.to_string());
+        if new_uid != old_uid {
+            self.id_to_path.remove(&old_uid);
+            self.tensor_network.remove_detached_node(&old_uid);
+        }
+
+        Ok(())
     }
 
     /// Insert a node with an explicit child_index for deterministic Sarkar reconstruction.

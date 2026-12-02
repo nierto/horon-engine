@@ -55,8 +55,22 @@ pub struct NodeInfo {
 }
 
 impl HTTStorage {
+    /// Embedding dimension configured for this storage instance.
+    pub fn dimension(&self) -> usize {
+        self.config.dimension
+    }
+
     /// Create a new HTT storage instance.
     pub fn new(config: HTTStorageConfig) -> Self {
+        Self::new_with_placement(config, None)
+    }
+
+    /// Create a new HTT storage instance with an optional custom
+    /// [`crate::placement::PlacementProvider`] (G29).
+    pub fn new_with_placement(
+        config: HTTStorageConfig,
+        placement_provider: Option<Arc<dyn crate::placement::PlacementProvider>>,
+    ) -> Self {
         let mut htt_config = HTTConfig::new(
             config.dimension,
             config.max_memory_nodes,
@@ -64,6 +78,9 @@ impl HTTStorage {
         );
         if config.tau > FixedPoint::from_int(0) {
             htt_config = htt_config.with_tau(config.tau);
+        }
+        if let Some(provider) = placement_provider {
+            htt_config = htt_config.with_placement_provider(provider);
         }
 
         let htt = Arc::new(HyperbolicTreeTensor::new(htt_config));
@@ -313,6 +330,68 @@ impl HTTStorage {
     pub fn position(&self, key: &str) -> IntegrationResult<crate::hyperbolic_geometry::HyperbolicPoint> {
         let normalized_key = Self::normalize_key(key);
         self.htt.position(&normalized_key)
+    }
+
+    /// Store data at `key` with an explicit Poincaré-ball coordinate `coords`
+    /// (upsert: updates value and moves position if `key` already exists) (G29).
+    pub fn store_with_position(
+        &self,
+        key: &str,
+        value: &[u8],
+        content_type: Option<String>,
+        coords: &[FixedPoint],
+    ) -> IntegrationResult<()> {
+        self.validate_query_coords(coords)?;
+        let point = super::hyperbolic_geometry::HyperbolicPoint::from_slice(coords);
+        if crate::constants::min_safe_disk_gap()
+            > FixedPoint::from_int(1) - point.coords().length_squared()
+        {
+            return Err(IntegrationError::ValidationFailed(format!(
+                "custom position for '{}' exceeds max_safe_radius",
+                key
+            )));
+        }
+
+        let normalized_key = Self::normalize_key(key);
+        let missing_ancestors = Self::find_missing_ancestors(&self.htt, &normalized_key);
+        for ancestor in &missing_ancestors {
+            if !self.htt.exists(ancestor) {
+                match self
+                    .htt
+                    .insert(ancestor, vec![], Some("application/x-directory".to_string()))
+                {
+                    Ok(()) | Err(IntegrationError::AlreadyExists(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        if self.htt.exists(&normalized_key) {
+            self.htt.update_value(&normalized_key, value.to_vec())?;
+            self.htt.set_position(&normalized_key, point)?;
+        } else {
+            match self
+                .htt
+                .insert_with_position(&normalized_key, value.to_vec(), content_type, point.clone())
+            {
+                Ok(()) => {}
+                Err(IntegrationError::AlreadyExists(_)) => {
+                    self.htt.update_value(&normalized_key, value.to_vec())?;
+                    self.htt.set_position(&normalized_key, point)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Move an existing node (embedded or data-only) to an explicit
+    /// Poincaré-ball coordinate `coords` (G29).
+    pub fn set_position(&self, key: &str, coords: &[FixedPoint]) -> IntegrationResult<()> {
+        self.validate_query_coords(coords)?;
+        let point = super::hyperbolic_geometry::HyperbolicPoint::from_slice(coords);
+        let normalized_key = Self::normalize_key(key);
+        self.htt.set_position(&normalized_key, point)
     }
 
     /// Upgrade a data-only key to a full geometric embedding (embed-on-demand — see

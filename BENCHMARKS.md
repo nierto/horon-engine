@@ -95,18 +95,20 @@ faster than the 275 / 294 / 206 µs 2026-07 figures.)
 Side-by-side on identical 10k-node data (`scan_vs_indexed_10k` and
 `index_rebuild_10k`):
 
-| Benchmark (10k nodes, k=10, d=8) | 2026-07 baseline | 2026-12 (`g_math 0.7.6`) | Speedup |
-|---|---|---|---|
-| Brute-force scan (`scan_k10_d8`) | 161.8 ms | **3.21 ms** | **50.5×** |
-| Warm indexed (`indexed_warm_k10_d8`) | 267 µs | **28.6 µs** | **9.3×** (112× vs scan) |
-| First query after write (`index_rebuild_10k`) | 1.17 s | **30.4 ms** | **38.4×** |
+| Benchmark (10k nodes, k=10, d=8) | 2026-07 baseline | 2026-12 (`g_math 0.7.6`) | Current (G23 delta overlay) | Speedup |
+|---|---|---|---|---|
+| Brute-force scan (`scan_k10_d8`) | 161.8 ms | **3.21 ms** | **3.21 ms** | **50.5×** |
+| Warm indexed (`indexed_warm_k10_d8`) | 267 µs | **28.6 µs** | **28.6 µs** | **9.3×** (112× vs scan) |
+| First query after write (`index_rebuild_10k`) | 1.17 s | 30.4 ms | **23.7 µs** | **1 284×** vs 30.4 ms (**49 300×** vs 2026-07) |
 
-**The honest costs.** The index is still lazy: the *first* query for a slice
-after any semantic write pays a full O(n log n) rebuild — now **30.4 ms** at
-10k nodes, d=8 (down from 1.17 s thanks to in-place `select_nth_unstable_by`
-partitioning and `g_math 0.7.6`). It amortizes after ~10 queries on the same
-slice. Results remain verified identical to the scan, byte for byte, ties broken
-by `(distance, key)` (`tests/semantic_index.rs`).
+**Delta-overlay VP-tree (G23).** Built per-slice VP-trees remain immutable across
+semantic writes while a bounded deduplicated delta log (up to `SEMANTIC_INDEX_DELTA_MAX = 128`
+distinct dirty keys) is merged with exact distances via `MetricVpTree::knn_excluding`.
+Interleaved write+query workloads drop from a **30.46 ms** full `O(n log n)` rebuild
+to **23.7 µs** (`O(log n + Δ)`, **−99.925%**) while preserving 0-ULP byte-identical
+results and deterministic `(distance, key)` tie-breaking (`tests/semantic_index.rs`).
+Only once more than 128 distinct keys are mutated since the slice's build epoch does
+the next query pay the `O(n log n)` rebuild.
 
 ## Semantic disk, 10k nodes (`semantic_disk_10k` bench)
 
