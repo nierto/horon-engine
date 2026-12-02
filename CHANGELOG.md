@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.11.0 - 2026-12-02
+
+### Added
+
+- **Incremental delta-overlay semantic VP-tree (G23):** Built per-slice VP-trees
+  stay immutable across interleaved semantic writes while a bounded deduplicated
+  `DeltaLog` (`SEMANTIC_INDEX_DELTA_MAX = 128`) is merged with exact distances via
+  `MetricVpTree::knn_excluding`. Cuts `index_rebuild_10k/write_then_query_k10_d8`
+  from **30.46 ms → 23.7 µs** (**1,284× speedup**) with 0-ULP exact parity.
+- **Pure Q64.64 geodesics & subtree-scoped queries (G22):** Added constant-speed
+  hyperbolic geodesic primitives (`HyperbolicPoint::geodesic_point`,
+  `geodesic_path`, `Store::hyperbolic_midpoint`, `geodesic_path`,
+  `geodesic_corridor`) and exact path-boundary-isolated subtree queries
+  (`Store::nearest_in_subtree`, `Store::nearest_semantic_in_subtree`).
+- **Zero-copy WebAssembly SDK (`wasm/` — `horon-wasm` & `@geodineum/horon-wasm`, G27):**
+  Added zero-dependency `cdylib` WASM bindings and ESM/TypeScript wrapper
+  transferring raw little-endian Q64.64 `BigInt` buffers with verified **0-ULP
+  bit-identical parity** between native x86-64 Rust and Node.js WASM, wired into
+  CI (`.github/workflows/ci.yml`).
+- **Parallel disjoint-subtree bulk embedding & slice warm-up (G28):** Added
+  `Store::embed_all_parallel`, `Store::embed_all_parallel_with_threads` (0-ULP
+  bit-identical to sequential `embed_all`), and concurrent
+  `Store::warm_semantic_slices` using pure `std::thread::scope` (zero extra
+  dependencies, clean `wasm32` fallback).
+- **Minimal pluggable placement seam & higher-dimensional hyperbolic index (G29):**
+  Added `PlacementProvider` trait, `PlacementContext`, `StoreConfig::placement_provider`,
+  `Store::put_with_position`, `Store::set_position`, and automatic non-planar
+  (`d > 2`) exact hyperbolic `MetricVpTree` routing with `within_radius` and
+  automatic reversion to planar `CellIndex`.
+
 ## 0.10.0 - 2026-12-01
 
 ### Breaking / Changed
