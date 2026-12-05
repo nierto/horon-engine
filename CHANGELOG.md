@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.11.1 - 2026-12-05
+
+### Fixed
+
+- **Indexed non-root `Store::nearest_in_subtree` (G22):** Non-root subtree
+  queries previously scanned the full `DashMap` and linearly evaluated every
+  node on each call (`O(N)` per query). `Store` now maintains an
+  epoch-validated, bounded per-prefix hyperbolic `MetricVpTree` cache
+  (`SUBTREE_VP_FLOOR = 64`, max `32` prefixes, auto-invalidated on any spatial
+  mutation via `spatial_epoch`), bringing repeated subtree k-NN queries to
+  `O(log N_sub)` with 0-ULP bit-identical parity against brute force.
+
+### Added
+
+- **`MetricVpTree::knn_filtered`:** Exact predicate-filtered k-NN over any
+  `Metric<P>` while preserving sound triangle-inequality pruning.
+- **`Store::is_auto_directory`:** Distinguishes auto-created empty directory
+  placeholders (implicit root `"/"` and auto-materialized parent paths with
+  `content_type == "application/x-directory"` and `size == 0`) from user-written
+  nodes.
+- **`HyperbolicTensorNetwork::spatial_epoch`:** Public read accessor for the
+  monotone spatial mutation counter.
+
 ## 0.11.0 - 2026-12-02
 
 ### Added
