@@ -309,3 +309,86 @@ fn geodesic_edge_cases_and_large_store_subtree_semantic() {
         assert!(k.starts_with("/sub_a/"), "leaked non-subtree key '{}'", k);
     }
 }
+
+
+#[test]
+fn nearest_in_subtree_indexed_matches_brute_force_and_invalidates_on_mutation() {
+    let store = Store::new();
+    // Populate > SUBTREE_VP_FLOOR (64) non-planar G29 nodes under /m and decoys under /other.
+    let mut sub_pts: Vec<(String, HyperbolicPoint)> = Vec::new();
+    for i in 0..160usize {
+        let x = ((i % 7) as f64 - 3.0) * 0.12;
+        let y = (((i / 7) % 7) as f64 - 3.0) * 0.12;
+        let z = (((i / 49) % 5) as f64 - 2.0) * 0.14;
+        let coords = [fp(x), fp(y), fp(z), fp(0.0)];
+        let k = format!("/m/node_{:03}", i);
+        store.put_with_position(&k, b"payload", &coords).unwrap();
+        sub_pts.push((k, HyperbolicPoint::from_slice(&coords)));
+    }
+    // Include /m itself (auto-created dir) in brute force check since nearest_in_subtree includes prefix.
+    if let Ok(m_pos) = store.position("/m") {
+        sub_pts.push(("/m".to_string(), HyperbolicPoint::from_slice(&m_pos)));
+    }
+    for i in 0..80usize {
+        let coords = [fp(0.01 * i as f64), fp(0.0), fp(0.0), fp(0.0)];
+        store
+            .put_with_position(&format!("/other/o_{:03}", i), b"decoy", &coords)
+            .unwrap();
+    }
+
+    // Multiple queries hit the cached subtree VP-tree and must match brute force bit-identically.
+    for q_raw in [
+        [fp(0.11), fp(-0.22), fp(0.18), fp(0.0)],
+        [fp(-0.30), fp(0.25), fp(-0.15), fp(0.0)],
+        [fp(0.0), fp(0.0), fp(0.28), fp(0.0)],
+    ] {
+        let q_pt = HyperbolicPoint::from_slice(&q_raw);
+        let mut expected: Vec<(String, FixedPoint)> = sub_pts
+            .iter()
+            .map(|(k, p)| (k.clone(), q_pt.hyperbolic_distance(p)))
+            .collect();
+        expected.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        expected.truncate(8);
+
+        let got1 = store.nearest_in_subtree("/m", &q_raw, 8).unwrap();
+        let got2 = store.nearest_in_subtree("/m", &q_raw, 8).unwrap();
+        assert_eq!(got1, expected, "first (build) query must match brute force");
+        assert_eq!(got2, expected, "second (cached) query must match brute force");
+        for (k, _) in &got1 {
+            assert!(k == "/m" || k.starts_with("/m/"), "leaked non-subtree key {k}");
+        }
+    }
+
+    // Mutate /m: insert a brand-new node right at the query point — cache MUST invalidate!
+    let exact_q = [fp(0.11), fp(-0.22), fp(0.18), fp(0.0)];
+    store
+        .put_with_position("/m/inserted_bullseye", b"hit", &exact_q)
+        .unwrap();
+    let after_insert = store.nearest_in_subtree("/m", &exact_q, 1).unwrap();
+    assert_eq!(after_insert[0].0, "/m/inserted_bullseye");
+    assert_eq!(after_insert[0].1.raw(), 0);
+
+    // Delete it — cache MUST invalidate again!
+    store.remove("/m/inserted_bullseye").unwrap();
+    let after_delete = store.nearest_in_subtree("/m", &exact_q, 1).unwrap();
+    assert_ne!(after_delete[0].0, "/m/inserted_bullseye");
+}
+
+#[test]
+fn is_auto_directory_distinguishes_placeholders_from_user_nodes() {
+    let store = Store::new();
+    assert!(store.is_auto_directory("/"), "implicit root '/' is an auto-directory");
+
+    store.put("/dept/team/doc", b"hello").unwrap();
+    assert!(store.is_auto_directory("/dept"));
+    assert!(store.is_auto_directory("/dept/team"));
+    assert!(!store.is_auto_directory("/dept/team/doc"));
+
+    // Explicit user node with empty payload is NOT an auto-directory (content_type != x-directory).
+    store.put("/empty_user", b"").unwrap();
+    assert!(!store.is_auto_directory("/empty_user"));
+
+    // Writing explicit payload to an auto-created directory promotes it out of auto-directory status.
+    store.put("/dept", b"department metadata").unwrap();
+    assert!(!store.is_auto_directory("/dept"));
+}

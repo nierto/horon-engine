@@ -18,18 +18,29 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use g_math::fixed_point::Q64_64 as FixedPoint;
 
 use super::config::HTTStorageConfig;
 use super::constants::{OUTLIER_KNN, OUTLIER_MIN_POPULATION};
 use super::hyperbolic_geometry::HyperbolicPoint;
-use super::metric_tree::{hyperbolic_ratio_sq, EuclideanMetric, MetricVpTree};
+use super::metric_tree::{
+    hyperbolic_ratio_sq, CachedNormPoint, EuclideanMetric, HyperbolicMetric, MetricVpTree,
+};
 use super::placement::PlacementProvider;
 use super::storage::{HTTStorage, NodeInfo};
 use super::tensor_network::HyperbolicTensorNetwork;
 use super::tree_tensor::IntegrationError;
+
+/// Minimum number of embedded nodes in a non-root subtree before
+/// [`Store::nearest_in_subtree`] builds and caches a per-prefix hyperbolic
+/// VP-tree instead of running a direct linear scan.
+const SUBTREE_VP_FLOOR: usize = 64;
+
+/// Maximum number of non-root subtree VP-trees retained simultaneously per
+/// `Store` (invalidated automatically whenever `spatial_epoch` advances).
+const MAX_CACHED_SUBTREE_VP_TREES: usize = 32;
 
 // ---------------------------------------------------------------------------
 // StoreError
@@ -222,6 +233,10 @@ pub trait QueryAdapter: Send + Sync {
 // Store
 // ---------------------------------------------------------------------------
 
+/// Epoch-validated per-prefix spatial VP-tree cache for `O(log N_sub)`
+/// [`Store::nearest_in_subtree`] queries on non-root subtrees.
+type SubtreeVpCache = RwLock<(u64, BTreeMap<String, Arc<MetricVpTree<CachedNormPoint>>>)>;
+
 /// A simple, ergonomic hierarchical data store backed by Hyperbolic Tree Tensors.
 ///
 /// All keys are path-like strings (e.g. `"/users/alice"`). Parent directories
@@ -248,6 +263,7 @@ pub trait QueryAdapter: Send + Sync {
 /// ```
 pub struct Store {
     inner: HTTStorage,
+    subtree_vp_cache: SubtreeVpCache,
 }
 
 impl Store {
@@ -261,6 +277,7 @@ impl Store {
         let htt_cfg = config.to_htt_config();
         Self {
             inner: HTTStorage::new_with_placement(htt_cfg, config.placement_provider),
+            subtree_vp_cache: RwLock::new((0, BTreeMap::new())),
         }
     }
 
@@ -498,16 +515,36 @@ impl Store {
         Ok(keys)
     }
 
+    /// Returns `true` when `key` is an auto-created empty directory placeholder
+    /// (such as the implicit root `"/"` or an automatically materialized parent
+    /// path with `content_type == "application/x-directory"` and zero payload
+    /// bytes).
+    ///
+    /// User-written nodes (including nodes with custom payloads written at a
+    /// directory path via `put("/dir", b"data")`) return `false`.
+    pub fn is_auto_directory(&self, key: &str) -> bool {
+        let Ok(info) = self.inner.get_node_info(key) else {
+            return false;
+        };
+        if info.size != 0 {
+            return false;
+        }
+        self.inner
+            .get_metadata(key)
+            .ok()
+            .and_then(|m| m.get("content_type").cloned())
+            .is_some_and(|ct| ct == "application/x-directory")
+    }
+
     /// Find the `k` nearest embedded nodes within the subtree rooted at `prefix`
     /// (`prefix` itself if present, plus all descendants under `prefix/`).
     ///
-    /// Exact: filters candidates in squared Möbius-ratio space (strictly
-    /// monotone in hyperbolic distance, avoiding per-candidate `sqrt` and
-    /// `atanh`) and computes exact Q64.64 `hyperbolic_distance` on the `k`
-    /// winners. Ties break deterministically by `(distance, key)`.
-    ///
-    /// When `prefix` normalizes to `"/"`, delegates directly to [`Store::nearest_k`]
-    /// (the cell index).
+    /// Exact: for `prefix == "/"` delegates to [`Store::nearest_k`]. For
+    /// non-root subtrees with at least `SUBTREE_VP_FLOOR` embedded nodes,
+    /// lazily builds and caches an epoch-validated hyperbolic [`MetricVpTree`]
+    /// so repeated queries run in `O(log N_sub)` with zero DashMap scans; below
+    /// the floor, runs a direct squared-Möbius-ratio scan. Ties break
+    /// deterministically by `(distance, key)`.
     pub fn nearest_in_subtree(
         &self,
         prefix: &str,
@@ -533,12 +570,88 @@ impl Store {
         }
 
         let query = HyperbolicPoint::from_slice(coords);
-        let q_norm_sq = query.coords().length_squared();
+        let tn = self.inner.shared_htt().tensor_network();
+        let cur_epoch = tn.spatial_epoch();
+
+        // Fast path: epoch-validated cached subtree VP-tree.
+        {
+            let guard = self
+                .subtree_vp_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.0 == cur_epoch {
+                if let Some(tree) = guard.1.get(&norm_prefix) {
+                    let q = CachedNormPoint::new(query);
+                    return Ok(tree.knn(&q, k, &HyperbolicMetric));
+                }
+            }
+        }
+
+        // Cache miss: collect embedded subtree nodes once at `build_epoch`.
+        let build_epoch = tn.spatial_epoch();
         let keys = self.subtree_keys(&norm_prefix)?;
 
-        // Max-heap on `(ratio_sq, key)` so the worst among the top-k sits on top.
-        let mut heap: BinaryHeap<HeapEntry<HyperbolicPoint>> =
-            BinaryHeap::with_capacity(k + 1);
+        if keys.len() >= SUBTREE_VP_FLOOR {
+            let mut entries: Vec<(String, CachedNormPoint)> = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Ok(pt) = self.position_fixed(&key) {
+                    entries.push((key, CachedNormPoint::new(pt)));
+                }
+            }
+            if entries.len() >= SUBTREE_VP_FLOOR {
+                let tree = Arc::new(MetricVpTree::build(entries, &HyperbolicMetric));
+                let q = CachedNormPoint::new(query);
+                let results = tree.knn(&q, k, &HyperbolicMetric);
+
+                let mut guard = self
+                    .subtree_vp_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let latest_epoch = tn.spatial_epoch();
+                if latest_epoch == build_epoch {
+                    if guard.0 != build_epoch {
+                        guard.1.clear();
+                        guard.0 = build_epoch;
+                    }
+                    if guard.1.len() >= MAX_CACHED_SUBTREE_VP_TREES
+                        && !guard.1.contains_key(&norm_prefix)
+                    {
+                        if let Some(first_key) = guard.1.keys().next().cloned() {
+                            guard.1.remove(&first_key);
+                        }
+                    }
+                    guard.1.insert(norm_prefix, tree);
+                }
+                return Ok(results);
+            }
+
+            // Fewer than `SUBTREE_VP_FLOOR` embedded nodes (mostly data-only):
+            // finish directly from the already-collected `entries` without re-scanning.
+            let q_norm_sq = query.coords().length_squared();
+            let mut heap: BinaryHeap<HeapEntry<HyperbolicPoint>> =
+                BinaryHeap::with_capacity(k + 1);
+            for (key, cnp) in entries {
+                let r_sq = hyperbolic_ratio_sq(&query, q_norm_sq, &cnp.point, cnp.norm_sq);
+                if heap.len() < k {
+                    heap.push(HeapEntry(r_sq, key, cnp.point));
+                } else if let Some(top) = heap.peek() {
+                    if r_sq < top.0 || (r_sq == top.0 && key < top.1) {
+                        heap.pop();
+                        heap.push(HeapEntry(r_sq, key, cnp.point));
+                    }
+                }
+            }
+            let mut results: Vec<(String, FixedPoint)> = heap
+                .into_iter()
+                .map(|HeapEntry(_, key, pt)| (key, query.hyperbolic_distance(&pt)))
+                .collect();
+            results.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            return Ok(results);
+        }
+
+        // Small subtree (< SUBTREE_VP_FLOOR): direct max-heap scan avoids VP-tree build cost.
+        let q_norm_sq = query.coords().length_squared();
+        let mut heap: BinaryHeap<HeapEntry<HyperbolicPoint>> = BinaryHeap::with_capacity(k + 1);
         for key in keys {
             let Ok(pt) = self.position_fixed(&key) else {
                 continue; // data-only nodes have no hyperbolic position

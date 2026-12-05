@@ -1043,6 +1043,11 @@ impl HyperbolicTensorNetwork {
         }
     }
 
+    /// Monotone counter incremented on any spatial insert, move, or removal.
+    pub fn spatial_epoch(&self) -> u64 {
+        self.spatial_epoch.load(Ordering::Acquire)
+    }
+
     /// Retrieve or lazily build the full-dimensional hyperbolic VP-tree used
     /// when non-planar (`d > 2`) embeddings are present (G29).
     fn get_or_build_vp_index(&self) -> Arc<MetricVpTree<CachedNormPoint>> {
