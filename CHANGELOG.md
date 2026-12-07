@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.2 - 2026-12-07
+
+### Fixed
+
+- **`max_degree_for_tau` hardening:** guarded against degenerate or extreme `tau` inputs so untrusted or malformed parameters cannot panic or overflow.
+- **`g_math` 0.7.7 → 0.7.8:** picks up parser and binary-deserializer hardening.
+
 ## 0.11.1 - 2026-12-05
 
 ### Fixed
