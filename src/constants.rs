@@ -200,6 +200,12 @@ pub fn min_safe_disk_gap() -> FixedPoint {
 /// an `atan`.
 #[inline]
 pub fn max_degree_for_tau(tau: FixedPoint) -> u32 {
+    if tau <= FixedPoint::from_int(0) {
+        return 1;
+    }
+    if tau >= FixedPoint::from_int(44) {
+        return u32::MAX;
+    }
     let denom = FixedPoint::from_int(2) * (-tau).exp().atan();
     if denom <= FixedPoint::from_int(0) {
         return u32::MAX;
