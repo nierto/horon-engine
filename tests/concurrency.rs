@@ -216,7 +216,6 @@ fn semantic_queries_during_semantic_writes() {
 
     let writer = {
         let store = Arc::clone(&store);
-        let encode = encode;
         thread::spawn(move || {
             for i in 50..150 {
                 let key = format!("/sem/item_{}", i);

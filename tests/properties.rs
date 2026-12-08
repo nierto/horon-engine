@@ -126,7 +126,7 @@ proptest! {
         prop_assert!(store.set_semantic("/n", aligned.clone()).is_ok());
 
         let mut misaligned = aligned;
-        misaligned.extend(std::iter::repeat(0u8).take(extra));
+        misaligned.extend(std::iter::repeat_n(0u8, extra));
         prop_assert!(store.set_semantic("/n", misaligned).is_err());
     }
 }

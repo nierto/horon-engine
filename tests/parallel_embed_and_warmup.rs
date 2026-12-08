@@ -112,7 +112,7 @@ fn warm_semantic_slices_builds_all_slices_concurrently_and_serves_warm_hits() {
     assert_eq!(tn.semantic_index_build_count(), 3);
 
     // Empty slice rejected cleanly.
-    assert!(store.warm_semantic_slices(&[2..2]).is_err());
+    assert!(store.warm_semantic_slices(std::slice::from_ref(&(2..2))).is_err());
 }
 
 #[test]

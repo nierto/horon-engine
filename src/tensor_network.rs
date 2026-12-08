@@ -105,6 +105,11 @@ const RAINBOW_BAND_STEP_DIV: i32 = 64;
 /// Warn when fan-out reaches this many bands (spacing degradation).
 const RAINBOW_BAND_WARN: u32 = 32;
 
+/// Threshold at which a node materializes a hash index for O(1) child
+/// dedup, removal, and replacement. Leaf and small-directory nodes keep
+/// `child_index == None` (zero extra heap allocation).
+const CHILD_INDEX_THRESHOLD: usize = 16;
+
 /// A node in the hyperbolic tensor network.
 ///
 /// Stores exact metadata and raw value bytes. Despite the historical name,
@@ -118,6 +123,9 @@ pub struct CompressedNode {
     value: Vec<u8>,
     /// Child node references by their geometric signatures
     children: Vec<GeometricSignature>,
+    /// Lazy O(1) lookup index (`unique_id -> position in children`),
+    /// materialized once `children.len() >= CHILD_INDEX_THRESHOLD`.
+    child_index: Option<HashMap<String, usize>>,
     /// Semantic coordinates — raw Q64.64 bytes (16 bytes per dimension).
     /// Empty if no semantic dimensions are set.
     semantic_coords: Vec<u8>,
@@ -132,9 +140,28 @@ impl CompressedNode {
             node_metadata: metadata,
             value,
             children: Vec::new(),
+            child_index: None,
             semantic_coords: Vec::new(),
             is_embedded: false,
         }
+    }
+
+    fn ensure_child_index(&mut self) {
+        if self.child_index.is_none() && self.children.len() >= CHILD_INDEX_THRESHOLD {
+            let mut map = HashMap::with_capacity(self.children.len() * 2);
+            for (idx, sig) in self.children.iter().enumerate() {
+                map.insert(sig.unique_id(), idx);
+            }
+            self.child_index = Some(map);
+        }
+    }
+
+    /// Replace the entire child list (used when upgrading a data-only parent
+    /// in place), keeping the lazy lookup index in sync.
+    pub(crate) fn set_children(&mut self, children: Vec<GeometricSignature>) {
+        self.children = children;
+        self.child_index = None;
+        self.ensure_child_index();
     }
 
     /// Whether this node has a geometric embedding in the Poincaré disk.
@@ -163,23 +190,91 @@ impl CompressedNode {
         self.node_metadata.touch();
     }
 
-    /// Add a child node reference (deduplicating by cached id).
+    /// Add a child node reference (deduplicating by cached id in O(1) once
+    /// the child list crosses [`CHILD_INDEX_THRESHOLD`]).
     pub fn add_child(&mut self, signature: GeometricSignature) {
+        if let Some(index) = &mut self.child_index {
+            if index.contains_key(signature.id()) {
+                return;
+            }
+            let pos = self.children.len();
+            index.insert(signature.unique_id(), pos);
+            self.children.push(signature);
+            return;
+        }
         if !self.children.iter().any(|sig| sig.id() == signature.id()) {
             self.children.push(signature);
+            self.ensure_child_index();
         }
     }
 
     /// Remove a child reference by unique id (used when the child is deleted).
+    /// O(1) via `swap_remove` + index update on wide parents.
     pub fn remove_child(&mut self, unique_id: &str) {
-        self.children.retain(|sig| sig.id() != unique_id);
+        if let Some(index) = &mut self.child_index {
+            if let Some(pos) = index.remove(unique_id) {
+                self.children.swap_remove(pos);
+                if pos < self.children.len() {
+                    let moved_id = self.children[pos].unique_id();
+                    index.insert(moved_id, pos);
+                }
+            }
+            return;
+        }
+        if let Some(pos) = self.children.iter().position(|sig| sig.id() == unique_id) {
+            self.children.swap_remove(pos);
+        }
     }
 
     /// Replace an existing child reference (`old_uid`) with `new_sig`, or add
-    /// `new_sig` if `old_uid` was not present.
+    /// `new_sig` if `old_uid` was not present. O(1) on wide parents.
     pub(crate) fn replace_child(&mut self, old_uid: &str, new_sig: GeometricSignature) {
-        self.children.retain(|sig| sig.id() != old_uid && sig.id() != new_sig.id());
-        self.children.push(new_sig);
+        if old_uid == new_sig.id() {
+            if let Some(index) = &self.child_index {
+                if let Some(&pos) = index.get(old_uid) {
+                    self.children[pos] = new_sig;
+                    return;
+                }
+            } else if let Some(slot) = self.children.iter_mut().find(|sig| sig.id() == old_uid) {
+                *slot = new_sig;
+                return;
+            }
+            self.add_child(new_sig);
+            return;
+        }
+
+        if let Some(index) = &mut self.child_index {
+            let new_already_present = index.contains_key(new_sig.id());
+            if let Some(old_pos) = index.remove(old_uid) {
+                if new_already_present {
+                    self.children.swap_remove(old_pos);
+                    if old_pos < self.children.len() {
+                        let moved_id = self.children[old_pos].unique_id();
+                        index.insert(moved_id, old_pos);
+                    }
+                } else {
+                    index.insert(new_sig.unique_id(), old_pos);
+                    self.children[old_pos] = new_sig;
+                }
+            } else if !new_already_present {
+                let pos = self.children.len();
+                index.insert(new_sig.unique_id(), pos);
+                self.children.push(new_sig);
+            }
+            return;
+        }
+
+        let new_already_present = self.children.iter().any(|sig| sig.id() == new_sig.id());
+        if let Some(old_pos) = self.children.iter().position(|sig| sig.id() == old_uid) {
+            if new_already_present {
+                self.children.swap_remove(old_pos);
+            } else {
+                self.children[old_pos] = new_sig;
+            }
+        } else if !new_already_present {
+            self.children.push(new_sig);
+            self.ensure_child_index();
+        }
     }
 
     /// Get the child node references.
@@ -631,7 +726,7 @@ impl HyperbolicTensorNetwork {
             child_index.to_string(),
         );
         if !existing_children.is_empty() {
-            node.children = existing_children;
+            node.set_children(existing_children);
         }
         let key_for_index = node.metadata().key.clone();
         let coords_for_index = if !semantic_coords.is_empty() {
@@ -764,7 +859,7 @@ impl HyperbolicTensorNetwork {
             // Higher dimensions stay at zero — children lie in a 2D geodesic submanifold
         } else {
             // 1D: alternate left/right
-            child_at_origin[0] = if child_index % 2 == 0 { r } else { -r };
+            child_at_origin[0] = if child_index.is_multiple_of(2) { r } else { -r };
         }
         let child_point = HyperbolicPoint::new(child_at_origin);
 

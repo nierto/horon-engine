@@ -192,7 +192,7 @@ pub fn power_distance(query: &FixedVector<FixedPoint>, site: &KleinPoint) -> Fix
     let mut dist_sq = FixedPoint::from_int(0);
     for i in 0..dim {
         let d = query[i] - site.coords[i];
-        dist_sq = dist_sq + d * d;
+        dist_sq += d * d;
     }
 
     dist_sq - site.weight
@@ -506,13 +506,13 @@ mod tests {
             HyperbolicPoint::new(v)
         }).collect();
 
-        let sites_k: Vec<KleinPoint> = sites_p.iter().map(|p| poincare_to_klein(p)).collect();
+        let sites_k: Vec<KleinPoint> = sites_p.iter().map(poincare_to_klein).collect();
 
         // Query points near each site — power NN should match hyperbolic NN
         for (qi, site) in sites_p.iter().enumerate() {
             // Query slightly perturbed from the site
             let mut q_coords = site.coords().clone();
-            q_coords[0] = q_coords[0] + constants::epsilon();
+            q_coords[0] += constants::epsilon();
             let q_p = HyperbolicPoint::new(q_coords.clone());
             let q_k = poincare_to_klein(&q_p);
 

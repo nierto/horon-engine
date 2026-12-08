@@ -333,6 +333,53 @@ fn neighbors_semantic_missing_key_returns_not_found() {
     );
 }
 
+/// Regression: inserting, upgrading, and removing tens of thousands of siblings
+/// under a single parent must stay O(N), not O(N^2). Previously `add_child`
+/// and `remove_child` scanned `children: Vec<GeometricSignature>` linearly,
+/// making 40,000 siblings under one parent take >300 s.
+#[test]
+fn wide_parent_40k_siblings_is_linear_not_quadratic() {
+    use std::time::Instant;
+
+    let store = Store::new();
+    const N: usize = 40_000;
+
+    let start = Instant::now();
+    store.put_data_only("/wide", b"parent").unwrap();
+    for i in 0..N {
+        store
+            .put_data_only(&format!("/wide/k_{i:05}"), b"v")
+            .unwrap();
+    }
+    let insert_elapsed = start.elapsed();
+    assert_eq!(store.children("/wide").unwrap().len(), N);
+    assert!(
+        insert_elapsed.as_secs() < 10,
+        "40,000 sibling inserts under one parent took {:?} (O(N^2) regression!)",
+        insert_elapsed
+    );
+
+    // Upgrade a subset in place (exercises `replace_child` through the index).
+    for i in 0..32 {
+        store.embed_existing(&format!("/wide/k_{i:05}")).unwrap();
+    }
+    assert_eq!(store.children("/wide").unwrap().len(), N);
+
+    // Bulk removal from the wide parent must also stay O(N).
+    let rem_start = Instant::now();
+    for i in 0..5_000 {
+        store.remove(&format!("/wide/k_{i:05}")).unwrap();
+    }
+    let rem_elapsed = rem_start.elapsed();
+    assert_eq!(store.children("/wide").unwrap().len(), N - 5_000);
+    assert!(
+        rem_elapsed.as_secs() < 10,
+        "5,000 sibling removals from a 40k parent took {:?} (O(N^2) regression!)",
+        rem_elapsed
+    );
+    assert!(store.inner().shared_htt().validate());
+}
+
 /// Exact fixed-point coordinates from decimal literals.
 fn fp(vals: &[f64]) -> Vec<g_math::fixed_point::Q64_64> {
     vals.iter().map(|&v| g_math::fixed_point::Q64_64::from_f64(v)).collect()

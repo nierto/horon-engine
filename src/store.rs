@@ -237,6 +237,9 @@ pub trait QueryAdapter: Send + Sync {
 /// [`Store::nearest_in_subtree`] queries on non-root subtrees.
 type SubtreeVpCache = RwLock<(u64, BTreeMap<String, Arc<MetricVpTree<CachedNormPoint>>>)>;
 
+/// One sample point along a [`Store::geodesic_corridor`]: `(parameter_t, nearest_neighbors)`.
+pub type GeodesicCorridorStep = (FixedPoint, Vec<(String, FixedPoint)>);
+
 /// A simple, ergonomic hierarchical data store backed by Hyperbolic Tree Tensors.
 ///
 /// All keys are path-like strings (e.g. `"/users/alice"`). Parent directories
@@ -409,7 +412,7 @@ impl Store {
     /// a misaligned vector would otherwise have its trailing partial dimension
     /// silently ignored by distance computations.
     pub fn set_semantic(&self, key: &str, coords: Vec<u8>) -> Result<(), StoreError> {
-        if coords.len() % 16 != 0 {
+        if !coords.len().is_multiple_of(16) {
             return Err(StoreError::InvalidOperation(format!(
                 "semantic coordinates must be a multiple of 16 bytes (one Q64.64 value per dimension); got {} bytes",
                 coords.len()
@@ -693,7 +696,7 @@ impl Store {
         k: usize,
         dim_range: Range<usize>,
     ) -> Result<Vec<(String, FixedPoint)>, StoreError> {
-        if query_coords.len() % 16 != 0 {
+        if !query_coords.len().is_multiple_of(16) {
             return Err(StoreError::InvalidOperation(format!(
                 "semantic query coordinates must be a multiple of 16 bytes; got {} bytes",
                 query_coords.len()
@@ -847,7 +850,7 @@ impl Store {
         key_b: &str,
         steps: usize,
         k_per_step: usize,
-    ) -> Result<Vec<(FixedPoint, Vec<(String, FixedPoint)>)>, StoreError> {
+    ) -> Result<Vec<GeodesicCorridorStep>, StoreError> {
         let path = self.geodesic_path(key_a, key_b, steps)?;
         let steps_fp = FixedPoint::from_int(steps as i32);
         let mut out = Vec::with_capacity(path.len());
@@ -935,7 +938,7 @@ impl Store {
         k: usize,
         dim_range: Range<usize>,
     ) -> Result<Vec<(String, FixedPoint)>, StoreError> {
-        if query_coords.len() % 16 != 0 {
+        if !query_coords.len().is_multiple_of(16) {
             return Err(StoreError::InvalidOperation(format!(
                 "semantic query coordinates must be a multiple of 16 bytes; got {} bytes",
                 query_coords.len()
@@ -981,6 +984,54 @@ impl Store {
         dim_range: Range<usize>,
     ) -> Result<Vec<(String, FixedPoint)>, StoreError> {
         self.neighbors_semantic(key, k, dim_range)
+    }
+
+    /// Execute a two-stage stratified geometric query directly on this store:
+    /// Stage 1 filters by exact categorical metadata predicates; Stage 2 ranks
+    /// survivors by the deterministic Q64.64 asymmetric weighted shortfall
+    /// quasimetric and returns a replayable SHA3-256 [`crate::QueryReceipt`].
+    pub fn query_stratified(
+        &self,
+        query: &crate::stratified::StratifiedQuery,
+    ) -> Result<crate::stratified::StratifiedQueryResponse, StoreError> {
+        crate::stratified::execute_stratified_query(self, query, |_| true)
+    }
+
+    /// Like [`Self::query_stratified`], restricting evaluation to keys where
+    /// `allow_key(key)` returns `true` (e.g. for GACL read-access enforcement
+    /// before candidate hashing or scoring).
+    pub fn query_stratified_filtered<F>(
+        &self,
+        query: &crate::stratified::StratifiedQuery,
+        allow_key: F,
+    ) -> Result<crate::stratified::StratifiedQueryResponse, StoreError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        crate::stratified::execute_stratified_query(self, query, allow_key)
+    }
+
+    /// Compute the exact multi-objective Pareto non-dominated frontier over
+    /// Stage-1 categorical survivors using deterministic Q64.64 shortfall and
+    /// headroom comparison, returning a replayable SHA3-256 [`crate::QueryReceipt`].
+    pub fn pareto_frontier(
+        &self,
+        query: &crate::stratified::StratifiedQuery,
+    ) -> Result<crate::stratified::StratifiedQueryResponse, StoreError> {
+        crate::stratified::execute_pareto_frontier(self, query, |_| true)
+    }
+
+    /// Like [`Self::pareto_frontier`], restricting evaluation to keys where
+    /// `allow_key(key)` returns `true`.
+    pub fn pareto_frontier_filtered<F>(
+        &self,
+        query: &crate::stratified::StratifiedQuery,
+        allow_key: F,
+    ) -> Result<crate::stratified::StratifiedQueryResponse, StoreError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        crate::stratified::execute_pareto_frontier(self, query, allow_key)
     }
 
     /// Find semantic outliers among the nodes under a key prefix:
@@ -1265,7 +1316,7 @@ impl Store {
         // in sorted order inside one lane).
         let worker_count = effective_threads.min(buckets.len());
         let mut ordered_buckets: Vec<Vec<String>> = buckets.into_values().collect();
-        ordered_buckets.sort_by(|a, b| b.len().cmp(&a.len()));
+        ordered_buckets.sort_by_key(|b| std::cmp::Reverse(b.len()));
 
         let mut lanes: Vec<Vec<Vec<String>>> = (0..worker_count).map(|_| Vec::new()).collect();
         let mut lane_loads: Vec<usize> = vec![0; worker_count];

@@ -77,7 +77,7 @@ impl HyperbolicPoint {
             let scale_factor = constants::near_boundary() / norm;
 
             for i in 0..self.coords.len() {
-                self.coords[i] = self.coords[i] * scale_factor;
+                self.coords[i] *= scale_factor;
             }
         }
     }
@@ -601,7 +601,7 @@ impl PoincareDisk {
         for i in 1..self.dimension - 1 {
             let (sin_i, cos_i) = angles[i].sincos();
             coords[i] = rho * sin_product * cos_i;
-            sin_product = sin_product * sin_i;
+            sin_product *= sin_i;
         }
 
         if self.dimension > 1 {
@@ -893,7 +893,7 @@ mod tests {
     #[test]
     fn test_ratio_ordering_matches_distance() {
         let query = HyperbolicPoint::from_f32_slice(&[0.1, 0.1, 0.0, 0.0]);
-        let points = vec![
+        let points = [
             HyperbolicPoint::from_f32_slice(&[0.2, 0.0, 0.0, 0.0]),
             HyperbolicPoint::from_f32_slice(&[0.5, 0.3, 0.0, 0.0]),
             HyperbolicPoint::from_f32_slice(&[-0.3, 0.1, 0.0, 0.0]),

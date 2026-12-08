@@ -112,13 +112,13 @@ fn main() {
     let t = Instant::now();
     let mut acc = FixedPoint::from_int(0);
     for _ in 0..1000 {
-        acc = acc + m.inner.proxy(a, b);
+        acc += m.inner.proxy(a, b);
     }
     println!("proxy ×1000: {:?} (acc {:?})", t.elapsed(), acc.to_f64());
     let t = Instant::now();
     let mut acc = FixedPoint::from_int(0);
     for _ in 0..100 {
-        acc = acc + m.inner.distance(a, b);
+        acc += m.inner.distance(a, b);
     }
     println!("exact ×100: {:?} (acc {:?})", t.elapsed(), acc.to_f64());
 

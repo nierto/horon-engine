@@ -239,7 +239,7 @@ fn test_power_distance_at_equidistant_sarkar_siblings() {
 
     // For a query near child 0, both metrics should agree on child 0 as nearest
     let mut q_coords = children_p[0].coords().clone();
-    q_coords[0] = q_coords[0] + fp_ratio(1, 100);
+    q_coords[0] += fp_ratio(1, 100);
     let q_p = HyperbolicPoint::new(q_coords);
     let q_k = poincare_to_klein(&q_p);
 
@@ -723,7 +723,7 @@ fn test_klein_known_values_negative() {
 fn test_power_distance_triangle_inequality_analog() {
     // Power distance is NOT a metric, but for sites at equal Klein norm,
     // the site closest in Euclidean should also be closest in power distance.
-    let sites = vec![
+    let sites = [
         KleinPoint::new(FixedVector::from_f32_slice(&[0.5, 0.0, 0.0, 0.0])),
         KleinPoint::new(FixedVector::from_f32_slice(&[-0.5, 0.0, 0.0, 0.0])),
         KleinPoint::new(FixedVector::from_f32_slice(&[0.0, 0.5, 0.0, 0.0])),

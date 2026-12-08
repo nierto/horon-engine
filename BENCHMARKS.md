@@ -92,6 +92,36 @@ Stores ≥ 256 nodes route `nearest_semantic` through a lazy per-slice VP-tree
 (d=2 slices: **17.7 µs / 16.6 µs / 19.7 µs** at 10k / 50k / 100k — 10.4–17.8×
 faster than the 275 / 294 / 206 µs 2026-07 figures.)
 
+> **Honest intrinsic-dimensionality disclosure (measured 2026-12-08):** The
+> historical `k10_d8` benchmark generator (`(i * 2654435761) ^ (d * 40503)`)
+> only varies the low bits across `d`, producing strongly correlated vectors
+> (low intrinsic dimensionality) where a VP-tree prunes >99% of nodes (~28 µs).
+> On **independent uniform i.i.d. 8D vectors** (`nearest_semantic/k10_d8_uniform_iid/10000`,
+> SplitMix64 per `(i, d)`), exact metric VP-tree lookup measures **1.07 ms**
+> median on this machine (still **~3× faster** than the 3.21 ms exact scan with
+> 0-ULP exact recall, while transparently exhibiting the mathematical curse of
+> dimensionality of exact metric trees in high uniform dimensions).
+
+## Wide-parent O(1) child index & Stratified Multi-Objective Engine (measured 2026-12-08, `v0.12.0`)
+
+- **Wide-parent 40,000 siblings (`tests/hardening_regressions.rs`):** Inserting
+  40,000 siblings under one parent, upgrading 32 in place, and removing 5,000
+  siblings completes in **0.51 s** release (`O(1)` lazy child index per wide
+  node, vs >300 s under the previous `O(N²)` linear child-list scan).
+- **Two-stage stratified shortfall & Pareto routing (`tests/stratified_engine.rs`):**
+  50 multi-objective routing scenarios across 120 zero-trust inference nodes
+  (categorical partitions `region` × `tee` + 6 continuous Q64.64 SLA axes:
+  `free_vram_gb`, `p99_latency_ms`, `cost_per_1k`, `uptime_pct`,
+  `throughput_tps`, `queue_depth`), evaluated against an independent asymmetric
+  SLA utility oracle in **<0.03 s total** with bit-identical SHA3-256 query
+  receipts:
+
+| Selection engine | Mean Spearman ρ (50 scenarios) | Top-1 exact match |
+|---|---|---|
+| **Two-stage stratified shortfall (`Store::query_stratified`)** | **1.0000** | **50 / 50** |
+| Orthodox coarse tag-predicate count | 0.3954 | 13 / 50 |
+| Symmetric Euclidean (`Store::nearest_semantic` on target vector) | 0.2536 | 9 / 50 |
+
 Side-by-side on identical 10k-node data (`scan_vs_indexed_10k` and
 `index_rebuild_10k`):
 

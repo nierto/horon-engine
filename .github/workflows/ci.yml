@@ -33,8 +33,30 @@ jobs:
           RUSTFLAGS: -D warnings
         run: cargo check --all-targets
 
+      - name: Clippy (all targets, warnings are errors)
+        run: cargo clippy --all-targets -- -D warnings
+
       - name: Test
         run: cargo test
+
+      - name: Package tarball check
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo package --allow-dirty
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout horon-engine
+        uses: actions/checkout@v4
+
+      - name: Rust MSRV toolchain (1.87.0)
+        uses: dtolnay/rust-toolchain@1.87.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify MSRV compilation and tests
+        run: cargo test --lib
 
   wasm:
     runs-on: ubuntu-latest

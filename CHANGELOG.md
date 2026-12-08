@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.12.0 - 2026-12-08
+
+### Added
+
+- **Two-stage stratified geometric query engine (`stratified` module):**
+  - `Store::query_stratified` & `Store::query_stratified_filtered`: Stage-1 exact categorical metadata predicates (`MetaPredicate::{Eq, NotEq, In, Prefix, Present}`) + Stage-2 deterministic `g_math` Q64.64 asymmetric weighted shortfall quasimetric (`AxisObjective::{at_least, at_most, exact}` with optional `hard_cap`, `AggregationNorm::{L1, L2, Chebyshev}`, and deterministic headroom + key tie-breaking).
+  - `Store::pareto_frontier` & `Store::pareto_frontier_filtered`: exact multi-objective Pareto non-dominated frontier over Stage-1 survivors.
+  - Replayable SHA3-256 `QueryReceipt` binding `(query_spec, canonical_candidate_set, ranked_output)` for zero-trust cross-architecture verification.
+  - 50-scenario empirical routing study (`tests/stratified_engine.rs`) proving `ρ = 1.0000` (50/50 Top-1) vs `0.3954` tag-predicate count and `0.2536` symmetric Euclidean.
+- **MSRV declared:** `rust-version = "1.87"`, enforced in CI alongside `cargo clippy --all-targets -- -D warnings` and `cargo package` verification.
+- **Honest 8D uniform i.i.d. semantic benchmark:** added `k10_d8_uniform_iid` in `benches/semantic.rs` and documented true 8D uniform scaling (`1.07 ms` at 10k nodes) alongside correlated-data numbers in `BENCHMARKS.md`.
+
+### Fixed
+
+- **Eliminated `O(N²)` wide-parent child-list scaling (`CompressedNode`):** added a lazy `O(1)` lookup index (`child_index`, materialized once `children.len() >= 16`, zero heap overhead for leaves/small nodes) so inserting 40,000 siblings + removing 5,000 under a single parent drops from **>300 s → 0.51 s** (`tests/hardening_regressions.rs`).
+- **Clippy clean:** zero warnings under `cargo clippy --all-targets -- -D warnings`.
+
 ## 0.11.2 - 2026-12-07
 
 ### Fixed

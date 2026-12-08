@@ -28,10 +28,22 @@ fn coords(vals: &[f64]) -> Vec<u8> {
         .collect()
 }
 
-/// Deterministic pseudo-random value in [0, 1) from an index pair.
+/// Deterministic low-intrinsic-dimension (correlated) value in [0, 1):
+/// preserves historical comparability with earlier benchmark tables.
 fn val(i: usize, d: usize) -> f64 {
     let x = (i.wrapping_mul(2654435761) ^ d.wrapping_mul(40503)) as u32;
     (x as f64) / (u32::MAX as f64)
+}
+
+/// Independent uniform i.i.d. value in [0, 1) via SplitMix64 on `(i, d)`.
+/// Exercises true 8D intrinsic dimensionality (curse-of-dimensionality test).
+fn val_uniform_iid(i: usize, d: usize) -> f64 {
+    let mut z = ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ ((d as u64).wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 11) as f64) / ((1u64 << 53) as f64)
 }
 
 /// Build a store with `n` data-only nodes, each carrying DIMS semantic dims.
@@ -46,6 +58,17 @@ fn build_semantic_store(n: usize) -> Store {
     store
 }
 
+fn build_uniform_semantic_store(n: usize) -> Store {
+    let store = Store::new();
+    for i in 0..n {
+        let key = format!("/u{}", i);
+        store.put_data_only(&key, b"x").expect("put");
+        let vals: Vec<f64> = (0..DIMS).map(|d| val_uniform_iid(i, d)).collect();
+        store.set_semantic(&key, coords(&vals)).expect("semantic");
+    }
+    store
+}
+
 fn bench_nearest_semantic(c: &mut Criterion) {
     let mut group = c.benchmark_group("nearest_semantic");
     group.sample_size(10);
@@ -54,7 +77,7 @@ fn bench_nearest_semantic(c: &mut Criterion) {
         let store = build_semantic_store(n);
         let query = coords(&(0..DIMS).map(|d| val(n / 2, d)).collect::<Vec<_>>());
 
-        // Full dimension slice, top-10.
+        // Full dimension slice, top-10 (correlated / low intrinsic dim).
         group.bench_with_input(BenchmarkId::new("k10_d8", n), &n, |b, _| {
             b.iter(|| black_box(store.nearest_semantic(&query, 10, 0..DIMS).unwrap()))
         });
@@ -64,6 +87,13 @@ fn bench_nearest_semantic(c: &mut Criterion) {
             b.iter(|| black_box(store.nearest_semantic(&query, 10, 0..2).unwrap()))
         });
     }
+
+    // Honest true-8D uniform i.i.d. benchmark at 10k nodes.
+    let uniform_10k = build_uniform_semantic_store(10_000);
+    let uniform_q = coords(&(0..DIMS).map(|d| val_uniform_iid(5_000, d)).collect::<Vec<_>>());
+    group.bench_with_input(BenchmarkId::new("k10_d8_uniform_iid", 10_000usize), &10_000usize, |b, _| {
+        b.iter(|| black_box(uniform_10k.nearest_semantic(&uniform_q, 10, 0..DIMS).unwrap()))
+    });
 
     group.finish();
 }

@@ -21,11 +21,14 @@ query primitive answers most questions: "what's nearby?"
 ## Why hyperbolic space fits trees
 
 Hyperbolic space grows exponentially with radius. Trees grow exponentially
-with depth. The match is exact: the engine places every node with Sarkar's
-construction, items in the same branch cluster, items in distant branches sit
-far apart. Placing a leaf is O(1) geometric work — one Möbius reflection, and
-no existing coordinate moves. Proof: [PROOF.md](PROOF.md), which is also candid
-about where the shipped embedding falls short of the theorem's hypothesis.
+with depth. The engine places siblings in concentric Vogel/phyllotaxis
+golden-angle bands around their parent using Möbius reflections (inspired by
+Sarkar's construction — band 0 sits at hyperbolic distance `τ`, cascading
+outward by `τ/64` every 256 siblings so high fan-out stays collision-free).
+Placing a leaf is O(1) geometric work — one Möbius reflection, and no existing
+coordinate moves. Proof & limits: [PROOF.md](PROOF.md), which is candid about
+where the shipped golden-angle placement differs from Sarkar's full-tree cone
+hypothesis.
 
 ## In production
 
@@ -83,12 +86,31 @@ This is how a catalog separates an item's *labeled* category from where its
 population actually positions it. The gap between the two is a
 miscategorization, visible in geometry and invisible in metadata.
 
+## Two-stage stratified routing & Pareto frontier
+
+For multi-objective routing and selection queries (e.g. zero-trust AI inference
+nodes, agent tool providers, SLA-constrained services), `Store::query_stratified`
+and `Store::pareto_frontier` separate discrete partitions from continuous SLAs:
+
+- **Stage 1 (Exact categorical predicates):** filters unordered enums (`region`,
+  `tee`, `protocol`, `tenant`) without distorting them onto continuous axes.
+- **Stage 2 (Asymmetric Q64.64 weighted shortfall quasimetric):** scores floors
+  (`AtLeast`), ceilings (`AtMost`), and exact targets (`Exact`) in pure Q64.64
+  fixed point — exceeding a floor or beating a ceiling incurs zero penalty and
+  optionally breaks ties by headroom.
+- **Replayable SHA3-256 receipt:** every response carries a deterministic
+  `QueryReceipt` binding `(query_spec, Stage-1 candidate_set, ranked_result)` so
+  independent nodes can verify bit-identical routing decisions across
+  architectures.
+
 ## Install
 
 ```toml
 [dependencies]
-horon-engine = "0.9"
+horon-engine = "0.12"
 ```
+
+Minimum Supported Rust Version (MSRV): **1.87**.
 
 All arithmetic is [gMath](https://github.com/nierto/gMath) Q64.64 fixed
 point (`g_math::fixed_point::Q64_64`). The format is a type, so no build
@@ -118,6 +140,8 @@ Per-symbol truth lives in the docblocks: `cargo doc --open`.
 | `set_semantic(key, coords)` / `get_semantic(key)` | Attach or read dimensional coordinates (raw Q64.64 bytes). |
 | `nearest_semantic(coords, k, range)` | k nearest by Euclidean distance across a dimension slice. |
 | `neighbors_semantic(key, k, range)` | Semantic neighbors of a stored node. |
+| `query_stratified(query)` | Two-stage categorical filter + Q64.64 asymmetric weighted shortfall ranking + SHA3-256 receipt. |
+| `pareto_frontier(query)` | Exact multi-objective Pareto non-dominated frontier over Stage-1 survivors + SHA3-256 receipt. |
 | `find_similar(key, k, range)` | "What's like this one?": task-shaped name for `neighbors_semantic`. |
 | `find_outliers(prefix, z, range)` | Nodes anomalously far from their peers under a prefix (average k-NN distance, z-score). |
 | `semantic_distance(a, b, range)` | Euclidean distance between two coordinate vectors. |

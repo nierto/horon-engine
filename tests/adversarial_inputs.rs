@@ -63,7 +63,15 @@ fn nearest_survives_coordinates_on_and_outside_the_disk() {
         ("outside", vec![2.0, 0.0, 0.0, 0.0]),
         ("far outside", vec![1e6, 0.0, 0.0, 0.0]),
         ("negative outside", vec![-3.0, -3.0, 0.0, 0.0]),
-        ("norm 1 diagonally", vec![0.707_106_78, 0.707_106_78, 0.0, 0.0]),
+        (
+            "norm 1 diagonally",
+            vec![
+                std::f64::consts::FRAC_1_SQRT_2,
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                0.0,
+            ],
+        ),
     ];
     for (label, coords) in cases {
         let c: Vec<FixedPoint> = coords.iter().copied().map(fp).collect();

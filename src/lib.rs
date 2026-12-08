@@ -66,6 +66,7 @@ pub mod concurrency;
 pub mod klein;
 pub mod placement;
 pub mod store;
+pub mod stratified;
 
 // Re-export key types
 pub use config::HTTStorageConfig;
@@ -77,6 +78,10 @@ pub use storage::{HTTStorage, NodeInfo};
 pub use klein::{KleinPoint, poincare_to_klein, klein_to_poincare, power_distance};
 pub use placement::{PlacementContext, PlacementProvider};
 pub use store::{QueryAdapter, QueryResult, SemanticOutlier, Store, StoreConfig, StoreError};
+pub use stratified::{
+    AggregationNorm, AxisObjective, MetaPredicate, ObjectiveDirection, QueryReceipt,
+    RankedCandidate, StratifiedQuery, StratifiedQueryResponse,
+};
 pub use semantic_disk::SemanticDisk;
 
 /// Version information
