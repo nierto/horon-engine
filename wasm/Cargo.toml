@@ -1,6 +1,6 @@
 [package]
 name = "horon-wasm"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "Zero-copy WebAssembly bindings for horon-engine (Store, SemanticDisk, subtrees, and geodesics)"
 authors = ["Niels Erik Toren"]
