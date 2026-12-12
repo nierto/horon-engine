@@ -2,8 +2,8 @@
 //!
 //! Default `horon-engine` stores place tree nodes via Sarkar's exact planar
 //! construction with zero trait-dispatch overhead. External adapters (such as
-//! learned hyperbolic embeddings from `horon-griemann`) can supply custom
-//! deterministic Q64.64 Poincaré coordinates either at insert time via
+//! custom learned hyperbolic embedding providers) can supply deterministic
+//! Q64.64 Poincaré coordinates either at insert time via
 //! [`PlacementProvider`] or post-hoc via [`crate::Store::put_with_position`]
 //! and [`crate::Store::set_position`].
 //!
