@@ -8,7 +8,6 @@ authors = ["Niels Erik Toren"]
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/nierto/horon-engine"
-homepage = "https://github.com/nierto/horon-engine"
 documentation = "https://docs.rs/horon-engine"
 keywords = ["tree", "tensor", "hyperbolic", "geometry", "data-structure"]
 categories = ["data-structures", "mathematics", "algorithms"]

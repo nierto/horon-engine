@@ -1012,11 +1012,7 @@ impl HyperbolicTreeTensor {
         }
 
         // path_map and id_to_path must have the same size
-        if self.path_map.len() != self.id_to_path.len() {
-            return false;
-        }
-
-        true
+        self.path_map.len() == self.id_to_path.len()
     }
 
     /// Get the underlying tensor network (for spatial queries).

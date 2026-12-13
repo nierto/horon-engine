@@ -887,9 +887,9 @@ mod tests {
         }
         // Monotone: sorting by proxy and by exact distance agree.
         let mut by_proxy = scored.clone();
-        by_proxy.sort_by(|a, b| a.0.cmp(&b.0));
+        by_proxy.sort_by_key(|a| a.0);
         let mut by_exact = scored;
-        by_exact.sort_by(|a, b| a.1.cmp(&b.1));
+        by_exact.sort_by_key(|a| a.1);
         let d_order: Vec<_> = by_proxy.iter().map(|(_, d)| *d).collect();
         let d_expected: Vec<_> = by_exact.iter().map(|(_, d)| *d).collect();
         assert_eq!(d_order, d_expected, "proxy ordering diverged from distance ordering");
