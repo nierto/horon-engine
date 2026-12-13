@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.0 - 2026-12-13
+
+### Breaking / Changed
+
+- **`g_math` 0.7.8 → 0.8.0:** upgrades the public fixed-point dependency (`g_math::fixed_point::Q64_64` and `FixedVector`) to `g_math 0.8.0` (correctly rounded norms/distances, panic-free fallible geometry kernels, and audited guarantees). Callers passing `g_math` types must upgrade to `g_math 0.8` together.
+- **`horon-wasm` synced to `0.13.0` (`g_math 0.8.0`):** verified 0-ULP `x86-64 == wasm32` parity across all `wasm/test.mjs` suites.
+
 ## 0.12.0 - 2026-12-08
 
 ### Added
