@@ -1,6 +1,6 @@
 [package]
 name = "horon-engine"
-version = "0.13.0"
+version = "0.13.1"
 edition = "2021"
 rust-version = "1.87"
 description = "Hyperbolic tree tensor engine - hierarchical data storage with depth-independent lookups"

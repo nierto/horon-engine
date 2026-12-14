@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.1 - 2026-12-14
+
+### Fixed
+
+- **Rust 1.100 Clippy & manifest clean:** resolved `clippy::needless_bool`, `clippy::unnecessary_sort_by`, and redundant `package.homepage` so all CI legs (`x86-64`, `arm64`, `msrv` 1.87.0, `wasm`) pass green on the release tag.
+
 ## 0.13.0 - 2026-12-13
 
 ### Breaking / Changed
